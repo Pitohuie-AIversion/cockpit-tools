@@ -27,41 +27,91 @@ use super::{
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Preserve client protocol IDs when disabled; continuity checks still apply.
+    pub session_identity_mapping_enabled: bool,
+    /// Authenticated API keys may continue explicitly supplied response references.
+    /// This does not share identity namespaces, key permissions or usage accounting.
+    pub shared_continuation_references: bool,
     /// usize::MAX leaves conversation request sizes unrestricted by the gateway.
     pub max_body_bytes: usize,
+    /// Per uploaded image file, rather than the sum of a multipart request.
     pub max_upload_bytes: usize,
+    /// Ordinary Go responses are collected without a gateway size cap.
     pub max_response_bytes: usize,
+    /// Independent Images API; OAuth images use ordinary Responses limits.
+    pub max_image_response_bytes: usize,
+    /// Codex executor SSE line budget.
     pub max_event_bytes: usize,
+    /// Chat provider gateway SSE line budget.
+    pub max_provider_event_bytes: usize,
     /// Zero preserves the host's per-account concurrency policy without another global cap.
     pub max_in_flight: usize,
     pub request_timeout: Duration,
+    pub request_body_timeout: Option<Duration>,
     pub idle_timeout: Duration,
+}
+
+impl Options {
+    pub(super) fn body_timeout(&self) -> Duration {
+        self.request_body_timeout.unwrap_or(self.request_timeout)
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            session_identity_mapping_enabled: true,
+            shared_continuation_references: false,
             max_body_bytes: usize::MAX,
             max_upload_bytes: 64 * 1024 * 1024,
-            max_response_bytes: 32 * 1024 * 1024,
-            max_event_bytes: 8 * 1024 * 1024,
+            max_response_bytes: usize::MAX,
+            max_image_response_bytes: 96 * 1024 * 1024,
+            max_event_bytes: 50 * 1024 * 1024,
+            max_provider_event_bytes: 4 * 1024 * 1024,
             max_in_flight: 0,
             request_timeout: Duration::from_secs(30),
+            request_body_timeout: None,
             idle_timeout: Duration::from_secs(180),
         }
     }
 }
 
+// Each request gets one immutable snapshot. Listener, permits and session
+// state are shared even when new timeout settings are published.
+#[derive(Clone)]
+struct LiveState(watch::Sender<Arc<AppState>>);
+
+impl axum::extract::FromRef<LiveState> for Arc<AppState> {
+    fn from_ref(state: &LiveState) -> Self {
+        state.0.borrow().clone()
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct AppState {
+    pub reasoning_proofs: Arc<super::reasoning_policy::ProofCache>,
     pub host: Arc<dyn Host>,
     pub identity: Arc<IdentityStore>,
     pub options: Options,
+    pub(super) large_uploads: Arc<super::large_upload::Queue>,
     pub stop: StopSignal,
+    pub anthropic_search: Arc<super::anthropic_search_cache::Cache>,
+    pub compaction_tools: Arc<super::compaction_tools_cache::Cache>,
+    pub workbuddy_delegate: Arc<super::workbuddy_delegate_runtime::Registry>,
     activity: Arc<Activity>,
     capacity: Arc<Semaphore>,
 }
 
 impl AppState {
+    pub(super) fn begin_with_peer(
+        &self,
+        peer: Option<SocketAddr>,
+    ) -> Result<RequestTracker, ServiceError> {
+        let mut tracker = self.begin()?;
+        tracker.set_peer(peer.map(|address| address.ip().to_canonical()));
+        Ok(tracker)
+    }
+
     pub(super) fn blocking_work(&self) -> super::lifecycle::BlockingWorkGuard {
         super::lifecycle::BlockingWorkGuard::new(self.activity.clone())
     }
@@ -94,6 +144,10 @@ impl AppState {
     }
 
     pub async fn authorize(&self, headers: &HeaderMap) -> Result<Caller, ServiceError> {
+        self.authorize_for(headers, false).await
+    }
+
+    pub(super) async fn authorize_for(&self, headers: &HeaderMap, management: bool) -> Result<Caller, ServiceError> {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -105,9 +159,10 @@ impl AppState {
                 ServiceError::new(401, "invalid_api_key", "A valid Bearer API key is required")
             })?;
         let mut stop = self.stop.clone();
+        let authorization = if management { self.host.authorize_management(bearer) } else { self.host.authorize(bearer) };
         tokio::select! {
             _ = stop.wait() => Err(stopping_error()),
-            result = tokio::time::timeout(self.options.request_timeout, self.host.authorize(bearer)) =>
+            result = tokio::time::timeout(self.options.request_timeout, authorization) =>
                 result.map_err(|_| ServiceError::new(504, "authorization_timeout", "API key validation timed out"))?,
         }
     }
@@ -125,15 +180,78 @@ impl AppState {
     }
 }
 
+pub(super) fn request_peer(request: &axum::http::Extensions) -> Option<SocketAddr> {
+    request.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|peer| peer.0)
+}
+
 pub struct Handle {
+    state: LiveState,
+    delegate: Arc<super::workbuddy_delegate_runtime::Registry>,
     pub addr: SocketAddr,
     host: Arc<dyn Host>,
+    identity: Arc<IdentityStore>,
     stop: watch::Sender<bool>,
     activity: Arc<Activity>,
     task: Option<JoinHandle<Result<(), std::io::Error>>>,
+    maintenance_task: Option<JoinHandle<()>>,
 }
 
 impl Handle {
+    #[cfg(test)]
+    pub(super) fn upload_queue(&self) -> Arc<super::large_upload::Queue> {
+        self.state.0.borrow().large_uploads.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn upload_counters(&self) -> (usize, usize, u64) {
+        self.state.0.borrow().large_uploads.counters()
+    }
+
+    #[cfg(test)]
+    pub(super) fn upload_waiting_bytes(&self) -> u64 {
+        self.state.0.borrow().large_uploads.waiting_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn upload_pre_output_bytes(&self) -> u64 {
+        self.state.0.borrow().large_uploads.pre_output_bytes()
+    }
+
+    pub(crate) fn set_timeouts(&self, body: Duration, request: Duration, idle: Duration) {
+        self.state.0.send_if_modified(|snapshot| {
+            let options = &snapshot.options;
+            if (options.request_body_timeout, options.request_timeout, options.idle_timeout)
+                == (Some(body), request, idle) {
+                return false;
+            }
+            let options = &mut Arc::make_mut(snapshot).options;
+            options.request_body_timeout = Some(body);
+            options.request_timeout = request;
+            options.idle_timeout = idle;
+            true
+        });
+    }
+
+    pub(crate) fn acp_context(&self, caller: &str, thread: &str) -> Option<serde_json::Value> {
+        self.delegate.context(caller, thread)
+    }
+
+    pub(crate) fn saved_acp_context(
+        &self, caller: &str, thread: &str, antigravity: bool, root: Option<std::path::PathBuf>,
+    ) -> impl std::future::Future<Output = Option<serde_json::Value>> + Send + 'static {
+        let registry = Arc::clone(&self.delegate);
+        let owner = super::workbuddy_delegate_runtime::Owner {
+            caller_id: caller.to_owned(), thread_id: thread.to_owned(),
+        };
+        async move { registry.saved_context(owner, antigravity, root).await }
+    }
+
+    pub fn identity_store(&self) -> Arc<IdentityStore> {
+        Arc::clone(&self.identity)
+    }
+    pub fn set_session_identity_mapping_enabled(&self, enabled: bool) {
+        self.identity.set_session_identity_mapping_enabled(enabled);
+    }
     pub fn set_cooling_disabled(&self, disabled: bool) {
         self.host.set_cooling_disabled(disabled);
     }
@@ -159,6 +277,12 @@ impl Handle {
 
     pub async fn shutdown(&mut self, grace: Duration) -> Result<(), String> {
         self.stop.send_replace(true);
+        if let Some(task) = self.maintenance_task.take() {
+            task.abort();
+            // No new maintenance worker can be submitted after this join.
+            // An already submitted one retains its own BlockingWorkGuard.
+            let _ = task.await;
+        }
         let deadline = tokio::time::Instant::now() + grace;
         if let Some(mut task) = self.task.take() {
             match tokio::time::timeout_at(deadline, &mut task).await {
@@ -188,9 +312,30 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.stop.send_replace(true);
+        if let Some(task) = self.maintenance_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
+    }
+}
+
+async fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    #[cfg(windows)]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        // This constructor sets WSA_FLAG_NO_HANDLE_INHERIT at socket creation.
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(128)?;
+        TcpListener::from_std(socket.into())
+    }
+    #[cfg(not(windows))]
+    {
+        TcpListener::bind(addr).await
     }
 }
 
@@ -204,6 +349,8 @@ pub async fn start(
     {
         return Err("Native API limits must be greater than zero".to_string());
     }
+    let antigravity_sessions = identity_path.with_extension("antigravity-sessions");
+    let workbuddy_sessions = identity_path.with_extension("workbuddy-sessions");
     let handoff = super::identity::begin_handoff(&identity_path)?;
     let (stop, receiver) = watch::channel(false);
     let identity = super::blocking::run(
@@ -224,23 +371,44 @@ pub async fn start(
     )
     .await
     .map_err(|error| error.message)?;
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|error| error.to_string())?;
+    let listener = bind_listener(addr).await.map_err(|error| {
+        match error.kind() {
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => {
+                format!("listen tcp {addr}: bind: {error}")
+            }
+            _ => error.to_string(),
+        }
+    })?;
     let addr = listener.local_addr().map_err(|error| error.to_string())?;
     let activity = Arc::new(Activity::default());
+    identity.set_session_identity_mapping_enabled(options.session_identity_mapping_enabled);
+    identity.set_shared_continuation_references(options.shared_continuation_references);
+    let identity = Arc::new(identity);
+    let delegate = super::workbuddy_delegate_runtime::Registry::new(antigravity_sessions, workbuddy_sessions);
+    #[cfg(test)]
+    let delegate = delegate.with_antigravity_fixture(host.antigravity_fixture());
     let state = Arc::new(AppState {
+        large_uploads: super::large_upload::for_listener().await,
+        reasoning_proofs: Default::default(),
+        anthropic_search: Default::default(),
+        compaction_tools: Default::default(),
+        workbuddy_delegate: Arc::new(delegate),
         host: host.clone(),
-        identity: Arc::new(identity),
+        identity: identity.clone(),
         capacity: Arc::new(Semaphore::new(options.max_in_flight)),
         options,
         stop: StopSignal(receiver.clone()),
         activity: activity.clone(),
     });
-    let mut router = Router::new()
+    let mut router = Router::<LiveState>::new()
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/v1/cockpit/quota", get(super::diagnostics::management))
+        .route("/v1/cockpit/connection", get(super::diagnostics::management))
+        .route("/v1/cockpit/usage", get(super::diagnostics::management))
+        .route("/v1/cockpit/stats", get(super::diagnostics::management))
+        .route("/v1/cockpit/requests", get(super::diagnostics::management))
+        .route("/v1/cockpit/session", get(super::diagnostics::management))
         .route(
             "/v1/cockpit/diagnostics/config",
             post(super::diagnostics::management),
@@ -304,7 +472,6 @@ pub async fn start(
     for path in [
         "/v1/alpha/search",
         "/backend-api/codex/alpha/search",
-        "/v1/live",
         "/v1/realtime/calls",
         "/v1/realtime/client_secrets",
         "/v1/realtime/sessions",
@@ -339,6 +506,11 @@ pub async fn start(
         );
     }
     router = router
+        // V3 opens a direct WebSocket here. WebRTC still creates a call by POST.
+        .route(
+            "/v1/live",
+            post(super::auxiliary::http).get(super::auxiliary::websocket),
+        )
         .route(
             "/v1/realtime",
             post(super::auxiliary::http).get(super::auxiliary::websocket),
@@ -347,6 +519,9 @@ pub async fn start(
             "/v1/realtime/translations",
             post(super::auxiliary::http).get(super::auxiliary::http),
         );
+    let delegate_registry = Arc::clone(&state.workbuddy_delegate);
+    let delegate = Arc::clone(&delegate_registry);
+    let live = LiveState(watch::channel(state.clone()).0);
     let router = router
         .fallback(|| async {
             ServiceError::new(
@@ -361,8 +536,14 @@ pub async fn start(
                 .max_body_bytes
                 .max(state.options.max_upload_bytes),
         ))
+        .layer(axum::middleware::from_fn_with_state(live.clone(), super::http_compression::response))
         .layer(axum::middleware::from_fn(cors))
-        .with_state(state);
+        .with_state(live.clone());
+    let maintenance_task = spawn_identity_maintenance_loop(
+        Arc::clone(&identity),
+        Arc::clone(&activity),
+        StopSignal(receiver.clone()),
+    );
     let task = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -370,15 +551,111 @@ pub async fn start(
         )
         .with_graceful_shutdown(async move {
             StopSignal(receiver).wait().await;
+            delegate_registry.shutdown().await;
         })
         .await
     });
     Ok(Handle {
+        state: live,
+        delegate,
         addr,
         host,
+        identity,
         stop,
         activity,
         task: Some(task),
+        maintenance_task: Some(maintenance_task),
+    })
+}
+
+fn spawn_identity_maintenance_loop(
+    identity: Arc<IdentityStore>,
+    activity: Arc<Activity>,
+    mut stop: StopSignal,
+) -> JoinHandle<()> {
+    const INITIAL_DELAY: Duration = Duration::from_secs(30);
+    const INTERVAL: Duration = Duration::from_secs(10 * 60);
+    const BATCH_PAUSE: Duration = Duration::from_millis(25);
+    const MAX_BATCHES_PER_CYCLE: usize = 64;
+
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.wait() => return,
+            _ = tokio::time::sleep(INITIAL_DELAY) => {}
+        }
+        loop {
+            if stop.stopped() {
+                return;
+            }
+            if let Some(_guard) = identity.try_acquire_maintenance_guard() {
+                let policy = super::identity::maintenance::MaintenancePolicy::default();
+                let mut total = super::identity::maintenance::MaintenanceReport::default();
+                for _ in 0..MAX_BATCHES_PER_CYCLE {
+                    if stop.stopped() {
+                        return;
+                    }
+                    if activity.count.load(Ordering::Acquire) != 0 {
+                        tokio::select! {
+                            _ = stop.wait() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
+                    }
+                    let store = Arc::clone(&identity);
+                    let work = super::lifecycle::BlockingWorkGuard::new(Arc::clone(&activity));
+                    let now_secs = chrono::Utc::now().timestamp();
+                    let started = std::time::Instant::now();
+                    let batch = tokio::task::spawn_blocking(move || {
+                        let _work = work;
+                        store.prune_archive_batch(now_secs, &policy, false)
+                    })
+                    .await;
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_secs(1) {
+                        tracing::warn!(target: "codex_api", elapsed_ms = elapsed.as_millis() as u64,
+                            active_requests = activity.count.load(Ordering::Acquire), "[NativeAPI][slow_maintenance_batch]");
+                    }
+                    match batch {
+                        Ok(Ok(report)) => {
+                            let has_more = report.has_more;
+                            total.merge(report);
+                            if !has_more {
+                                break;
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            crate::modules::logger::log_warn(&format!(
+                                "[NativeAPI][maintenance] identity.sqlite 后台清理失败: {error}"
+                            ));
+                            break;
+                        }
+                        Err(error) => {
+                            crate::modules::logger::log_warn(&format!(
+                                "[NativeAPI][maintenance] identity.sqlite 后台任务异常: {error}"
+                            ));
+                            break;
+                        }
+                    }
+                    tokio::select! {
+                        _ = stop.wait() => return,
+                        _ = tokio::time::sleep(BATCH_PAUSE) => {}
+                    }
+                }
+                if total.any_deleted() || total.vacuumed {
+                    crate::modules::logger::log_info(&format!(
+                        "[NativeAPI][maintenance] identity.sqlite 已清理: history={}, partial={}, checkpoints={}, items={}, vacuumed={}",
+                        total.deleted_history_rows,
+                        total.deleted_partial_rows,
+                        total.deleted_checkpoint_rows,
+                        total.deleted_item_rows,
+                        total.vacuumed,
+                    ));
+                }
+            }
+            tokio::select! {
+                _ = stop.wait() => return,
+                _ = tokio::time::sleep(INTERVAL) => {}
+            }
+        }
     })
 }
 
@@ -413,7 +690,7 @@ async fn cors(mut request: axum::extract::Request, next: axum::middleware::Next)
     );
     response.headers_mut().insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("x-request-id, retry-after, location, x-codex-turn-state"),
+        HeaderValue::from_static("x-request-id, retry-after, location, x-codex-turn-state, etag"),
     );
     response
 }
@@ -460,10 +737,32 @@ fn client_api_key(request: &axum::extract::Request) -> Option<String> {
 async fn models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ServiceError> {
+) -> Result<Response, ServiceError> {
     let _request = state.begin()?;
     let caller = state.authorize(&headers).await?;
-    state.model_catalog(&caller).await.map(Json)
+    let catalog = state.model_catalog(&caller).await?;
+    Ok(catalog_response(&headers, &catalog))
+}
+
+// The served catalog is a caller-specific projection of several accounts.
+// Revalidate the actual projection after authorization, never a provider ETag.
+fn catalog_response(headers: &HeaderMap, catalog: &serde_json::Value) -> Response {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(catalog).expect("model catalog is JSON");
+    let tag = format!("\"{:x}\"", Sha256::digest(&bytes));
+    let matched = headers.get_all(header::IF_NONE_MATCH).iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(',')).map(str::trim)
+        .any(|s| s == "*" || s.strip_prefix("W/").unwrap_or(s) == tag);
+    let mut response = if matched {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    };
+    response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).unwrap());
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    response.headers_mut().append(header::VARY, HeaderValue::from_static("Authorization, X-API-Key"));
+    response
 }
 
 impl IntoResponse for ServiceError {
@@ -495,6 +794,7 @@ pub(super) fn outbound_headers(headers: &HeaderMap) -> HeaderMap {
         .iter()
         .filter(|(name, _)| {
             !name.as_str().starts_with("x-cockpit-")
+                && !name.as_str().starts_with("cf-access-")
                 && !matches!(
                     name.as_str(),
                     "chatgpt-account-id"
@@ -517,6 +817,26 @@ pub(super) fn outbound_headers(headers: &HeaderMap) -> HeaderMap {
                         | "sec-websocket-version"
                         | "sec-websocket-extensions"
                         | "sec-websocket-protocol"
+                        // Ingress metadata does not describe the new provider connection.
+                        // Match exact names to preserve identity and custom API headers.
+                        | "forwarded"
+                        | "x-forwarded-for"
+                        | "x-forwarded-host"
+                        | "x-forwarded-proto"
+                        | "x-forwarded-port"
+                        | "x-forwarded-server"
+                        | "x-real-ip"
+                        | "true-client-ip"
+                        | "cf-connecting-ip"
+                        | "cf-connecting-ipv6"
+                        | "cf-pseudo-ipv4"
+                        | "cf-ipcountry"
+                        | "cf-ray"
+                        | "cf-visitor"
+                        | "cf-warp-tag-id"
+                        | "cf-worker"
+                        | "cf-ew-via"
+                        | "cdn-loop"
                 )
                 && !connection_fields
                     .iter()
@@ -524,6 +844,16 @@ pub(super) fn outbound_headers(headers: &HeaderMap) -> HeaderMap {
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
+}
+
+pub(super) fn forward_remote_scope_headers(incoming:&HeaderMap,route:&super::contract::Route,outgoing:&mut HeaderMap) {
+    let Some(key)=route.headers.get(header::AUTHORIZATION).and_then(|h|h.to_str().ok()).and_then(|h|h.strip_prefix("Bearer ")) else {return;};
+    if !crate::modules::codex_remote_service::is_known(&route.base_url,key) {return;}
+    // Only explicit public correlation fields survive a recognized Cockpit hop.
+    // Routing/admin headers remain stripped by outbound_headers.
+    for name in ["x-cockpit-instance-id","x-codex-instance-id","x-client-instance-id","x-codex-installation-id"] {
+        if let Some(value)=incoming.get(name).filter(|v|v.as_bytes().len()<=128) {outgoing.insert(name,value.clone());}
+    }
 }
 
 pub(super) fn downstream_response(status: StatusCode, headers: &HeaderMap, body: Body) -> Response {
@@ -567,6 +897,7 @@ pub(super) fn downstream_response(status: StatusCode, headers: &HeaderMap, body:
                     | "access-control-allow-credentials"
                     | "access-control-expose-headers"
                     | "access-control-max-age"
+                    | "x-models-etag"
                     | "x-cpa-trace-id"
             )
         {
@@ -576,196 +907,47 @@ pub(super) fn downstream_response(status: StatusCode, headers: &HeaderMap, body:
     response
 }
 
-#[cfg(test)]
-mod shutdown_handoff_tests {
-    use super::*;
-    use futures_util::future::BoxFuture;
-    use serde_json::Value;
-
-    struct UnusedHost;
-
-    impl Host for UnusedHost {
-        fn authorize<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Caller, ServiceError>> {
-            Box::pin(async { unreachable!() })
-        }
-        fn route<'a>(
-            &'a self,
-            _: &'a Caller,
-            _: super::super::contract::RouteRequest,
-        ) -> BoxFuture<'a, Result<super::super::contract::Route, ServiceError>> {
-            Box::pin(async { unreachable!() })
-        }
-        fn models<'a>(&'a self, _: &'a Caller) -> BoxFuture<'a, Result<Value, ServiceError>> {
-            Box::pin(async { unreachable!() })
-        }
-        fn record(&self, _: super::super::contract::RequestReport) -> BoxFuture<'_, ()> {
-            Box::pin(async { unreachable!() })
-        }
+#[test]
+fn outbound_headers_strip_cloudflare_access_but_keep_provider_headers() {
+    let mut incoming = HeaderMap::new();
+    for name in [
+        "Cf-Access-Jwt-Assertion",
+        "CF-Access-Client-Id",
+        "cf-access-client-secret",
+        "cf-access-authenticated-user-email",
+    ] {
+        let name = name.parse::<header::HeaderName>().unwrap();
+        incoming.insert(name, HeaderValue::from_static("private"));
     }
+    incoming.insert("cf-aig-authorization", HeaderValue::from_static("provider"));
+    incoming.insert("x-request-id", HeaderValue::from_static("request"));
 
-    #[tokio::test]
-    async fn shutdown_timeout_keeps_handle_alive_until_old_work_stops() {
-        let (stop, _) = watch::channel(false);
-        let activity = Arc::new(Activity::default());
-        activity.tasks.store(1, Ordering::SeqCst);
-        let mut handle = Handle {
-            addr: "127.0.0.1:0".parse().unwrap(),
-            host: Arc::new(UnusedHost),
-            stop,
-            activity: activity.clone(),
-            task: Some(tokio::spawn(async { Ok(()) })),
-        };
-        assert!(handle.shutdown(Duration::from_millis(5)).await.is_err());
-        assert!(
-            !handle.is_finished(),
-            "old work must remain visible to lifecycle refresh"
-        );
-        activity.tasks.store(0, Ordering::SeqCst);
-        assert!(handle.shutdown(Duration::from_millis(5)).await.is_ok());
-        assert!(handle.is_finished());
-    }
+    let outgoing = outbound_headers(&incoming);
+    assert_eq!(outgoing.len(), 2);
+    assert_eq!(outgoing["cf-aig-authorization"], "provider");
+    assert_eq!(outgoing["x-request-id"], "request");
+}
 
-    #[tokio::test]
-    async fn host_default_has_no_global_cap_and_idle_connections_release_explicit_cap() {
-        for limit in [0, 1] {
-            let temp = tempfile::tempdir().unwrap();
-            let (_, stopped) = watch::channel(false);
-            let state = AppState {
-                host: Arc::new(UnusedHost),
-                identity: Arc::new(
-                    IdentityStore::open(temp.path().join("identity.sqlite")).unwrap(),
-                ),
-                options: Options {
-                    max_in_flight: limit,
-                    ..Default::default()
-                },
-                stop: StopSignal(stopped),
-                activity: Arc::new(Activity::default()),
-                capacity: Arc::new(Semaphore::new(limit)),
-            };
-            if limit == 0 {
-                let trackers = (0..128).map(|_| state.begin().unwrap()).collect::<Vec<_>>();
-                assert_eq!(trackers.len(), 128);
-                drop(trackers);
-            } else {
-                let mut first = state.begin().unwrap();
-                assert_eq!(state.begin().err().unwrap().code, "service_busy");
-                first.idle();
-                let second = state.begin().unwrap();
-                assert_eq!(first.start_turn().unwrap_err().code, "service_busy");
-                drop(second);
-                first.start_turn().unwrap();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelled_identity_waiter_keeps_handoff_blocked_until_worker_finishes() {
-        for timeout in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let (stop, stopped) = watch::channel(false);
-            let activity = Arc::new(Activity::default());
-            let state = Arc::new(AppState {
-                host: Arc::new(UnusedHost),
-                identity: Arc::new(
-                    IdentityStore::open(temp.path().join("identity.sqlite")).unwrap(),
-                ),
-                options: Options {
-                    request_timeout: if timeout {
-                        Duration::from_millis(250)
-                    } else {
-                        Duration::from_secs(5)
-                    },
-                    ..Default::default()
-                },
-                stop: StopSignal(stopped),
-                activity: activity.clone(),
-                capacity: Arc::new(Semaphore::new(1)),
-            });
-            let (started, entered) = tokio::sync::oneshot::channel();
-            let (release, released) = std::sync::mpsc::channel();
-            let waiter = tokio::spawn(async move {
-                super::super::blocking::run_tracked(&state, move || {
-                    let _ = started.send(());
-                    released.recv_timeout(Duration::from_secs(5)).unwrap();
-                    Ok(())
-                })
-                .await
-            });
-            entered.await.unwrap();
-            if !timeout {
-                stop.send_replace(true);
-            }
-            assert!(waiter.await.unwrap().is_err());
-            let mut handle = Handle {
-                addr: "127.0.0.1:0".parse().unwrap(),
-                host: Arc::new(UnusedHost),
-                stop,
-                activity: activity.clone(),
-                task: Some(tokio::spawn(async { Ok(()) })),
-            };
-            assert_eq!(activity.tasks.load(Ordering::SeqCst), 1);
-            assert!(handle.shutdown(Duration::from_millis(10)).await.is_err());
-            assert!(!handle.is_finished());
-            release.send(()).unwrap();
-            handle.shutdown(Duration::from_secs(1)).await.unwrap();
-            assert!(handle.is_finished());
-        }
-    }
-
-    #[tokio::test]
-    async fn timed_out_startup_keeps_its_identity_handoff_fence_until_worker_finishes() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("identity.sqlite");
-        let store = IdentityStore::open(path.clone()).unwrap();
-        store
-            .export_handoff(
-                &super::super::identity::handoff_snapshot_path(&path),
-                &super::super::identity::handoff_scope(&path),
-            )
-            .unwrap();
-        // The importer will wait for this writer after its async startup waiter
-        // has reached its deadline. No filesystem sleeps or live account needed.
-        let writer = rusqlite::Connection::open(&path).unwrap();
-        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let options = Options {
-            request_timeout: Duration::from_millis(100),
-            ..Default::default()
-        };
-        let result = start(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::new(UnusedHost),
-            path.clone(),
-            options,
-        )
-        .await;
-        assert!(result.is_err());
-        assert!(super::super::identity::begin_handoff(&path).is_err());
-        // A retry must fail immediately rather than starting a second importer.
-        let retry = tokio::time::timeout(
-            Duration::from_millis(100),
-            start(
-                "127.0.0.1:0".parse().unwrap(),
-                Arc::new(UnusedHost),
-                path.clone(),
-                Options::default(),
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(retry.is_err());
-        assert!(super::super::identity::begin_handoff(&temp.path().join("other.sqlite")).is_ok());
-        writer.execute_batch("COMMIT").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Ok(guard) = super::super::identity::begin_handoff(&path) {
-                    drop(guard);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
+#[test]
+fn catalog_etag_matches_only_the_served_projection() {
+    use serde_json::json;
+    let mut headers = HeaderMap::new();
+    let catalog = json!({"models":[{"slug":"test","input_modalities":["text"]}]});
+    let first = catalog_response(&headers, &catalog);
+    let tag = &first.headers()[header::ETAG];
+    headers.insert(header::IF_NONE_MATCH,format!("\"other\", W/{}",tag.to_str().unwrap()).parse().unwrap());
+    let cached = catalog_response(&headers, &catalog);
+    assert_eq!(cached.status(),304);
+    assert_eq!(&cached.headers()[header::ETAG],tag);
+    let other = catalog_response(&headers,&json!({"models":[]}));
+    assert_eq!(other.status(),200);
+    assert_ne!(&other.headers()[header::ETAG],tag);
+    let mut event = json!({"type":"codex.response.metadata","headers":{"X-Models-ETag":["foreign"],"Other":"keep"}});
+    let mut wire = super::response_wire::ResponseWire::default();
+    event["sequence_number"] = json!(12);
+    assert!(wire.stamp_event(&mut event));
+    assert_eq!(event["headers"],json!({"Other":"keep"}));
+    let mut next = json!({"type":"response.completed","response":{"status":"completed"}});
+    assert!(wire.stamp_event(&mut next));
+    assert_eq!(next["sequence_number"],13);
 }

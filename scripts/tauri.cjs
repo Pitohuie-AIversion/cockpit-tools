@@ -2,14 +2,14 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { prepareCockpitCliBundle } = require('./cockpit-cli-bundle.cjs');
 
 const repoRoot = path.resolve(__dirname, '..');
-const goBinPath = 'C:\\Program Files\\Go\\bin';
 const cargoBinPath = path.join(os.homedir(), '.cargo', 'bin');
 
 function withToolchainPaths(options = {}) {
   const currentPath = process.env.PATH || '';
-  const extraPaths = [cargoBinPath, goBinPath].filter((dir) => fs.existsSync(dir));
+  const extraPaths = [cargoBinPath].filter((dir) => fs.existsSync(dir));
   const pathValue = extraPaths.length > 0
     ? `${extraPaths.join(path.delimiter)}${path.delimiter}${currentPath}`
     : currentPath;
@@ -42,12 +42,24 @@ function run(command, args, options = {}) {
 }
 
 function runFinal(command, args, options = {}) {
-  const result = spawnSync(command, args, {
-    cwd: repoRoot,
-    stdio: 'inherit',
-    shell: false,
-    ...withToolchainPaths(options),
-  });
+  const isMacBuild = process.platform === 'darwin' && ['build', 'bundle'].includes(process.argv[2]);
+  const mounts = isMacBuild ? require('./release/dmg-mounts.cjs').createDmgMounts() : null;
+  if (mounts) {
+    mounts.watchBuildImages(path.resolve(repoRoot, process.env.CARGO_TARGET_DIR || 'target'));
+    mounts.installExitHandlers();
+  }
+  let result;
+  try {
+    result = spawnSync(command, args, {
+      cwd: repoRoot,
+      stdio: 'inherit',
+      shell: false,
+      ...withToolchainPaths(options),
+    });
+  } finally {
+    // Also clean Tauri's writable scratch image when the bundler fails.
+    mounts?.cleanup();
+  }
 
   if (result.error) {
     throw result.error;
@@ -56,15 +68,19 @@ function runFinal(command, args, options = {}) {
   process.exit(typeof result.status === 'number' ? result.status : 1);
 }
 
+const tauriArgs = process.argv.slice(2);
+const windows = process.platform === 'win32';
+
 function runTauriDirect() {
-  run('npm.cmd', ['run', 'sync-version'], { shell: process.platform === 'win32' });
-  runFinal('npx.cmd', ['tauri', ...process.argv.slice(2)], { shell: process.platform === 'win32' });
+  const extension = windows ? '.cmd' : '';
+  run(`npm${extension}`, ['run', 'sync-version'], { shell: windows });
+  const args = prepareCockpitCliBundle({
+    args: tauriArgs, platform: process.platform, repoRoot, run, toolchainOptions: withToolchainPaths(),
+  });
+  runFinal(process.execPath, [path.join(repoRoot, 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), ...args]);
 }
 
-if (process.platform !== 'win32') {
-  run('npm', ['run', 'sync-version']);
-  runFinal('npx', ['tauri', ...process.argv.slice(2)]);
-}
+if (!windows || process.env.CI || process.env.COCKPIT_TAURI_VCVARS_READY) runTauriDirect();
 
 const vcvarsCandidates = [
   'C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat',
@@ -81,7 +97,6 @@ if (!vcvars64Path) {
 
 const tempScriptPath = path.join(os.tmpdir(), `cockpit-tools-tauri-${process.pid}.cmd`);
 const tauriCliPath = path.join(repoRoot, 'node_modules', '.bin', 'tauri.cmd');
-const tauriArgs = process.argv.slice(2);
 
 if (!fs.existsSync(tauriCliPath)) {
   console.warn('Local tauri CLI not found, falling back to the existing shell environment.');
@@ -96,18 +111,22 @@ const quotedArgs = tauriArgs.map((arg) => {
 });
 const scriptBody = [
   '@echo off',
-  `set "PATH=${cargoBinPath};${goBinPath};%PATH%"`,
+  `set "PATH=${cargoBinPath};%PATH%"`,
   `call "${vcvars64Path}"`,
   'if errorlevel 1 exit /b %errorlevel%',
-  'call npm.cmd run sync-version',
-  'if errorlevel 1 exit /b %errorlevel%',
-  `call "${tauriCliPath}" ${quotedArgs.join(' ')}`.trim(),
+  'set "COCKPIT_TAURI_VCVARS_READY=1"',
+  `"${process.execPath}" "${__filename}" ${quotedArgs.join(' ')}`.trim(),
 ].join('\r\n');
 
 fs.writeFileSync(tempScriptPath, scriptBody);
 
+let result;
 try {
-  runFinal('cmd.exe', ['/d', '/c', tempScriptPath]);
+  result = spawnSync('cmd.exe', ['/d', '/c', tempScriptPath], {
+    cwd: repoRoot, stdio: 'inherit', ...withToolchainPaths(),
+  });
 } finally {
   fs.rmSync(tempScriptPath, { force: true });
 }
+if (result.error) throw result.error;
+process.exit(result.status ?? 1);

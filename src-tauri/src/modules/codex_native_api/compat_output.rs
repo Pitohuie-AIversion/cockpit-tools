@@ -11,10 +11,12 @@ pub(crate) fn usage(usage: &Value, flavor: CompatFlavor) -> Value {
     let reasoning = usage
         .pointer("/output_tokens_details/reasoning_tokens")
         .and_then(Value::as_u64);
+    let cache_write = usage.pointer("/input_tokens_details/cache_write_tokens").and_then(Value::as_u64)
+        .filter(|n| *n > 0).or_else(|| usage.pointer("/input_tokens_details/cache_creation_tokens").and_then(Value::as_u64)).unwrap_or(0);
     match flavor {
         CompatFlavor::Claude => {
             if let Some(n) = input {
-                out["input_tokens"] = json!(n.saturating_sub(cache.unwrap_or(0)));
+                out["input_tokens"] = json!(n.saturating_sub(cache.unwrap_or(0)).saturating_sub(cache_write));
             }
             if let Some(n) = output {
                 out["output_tokens"] = json!(n);
@@ -144,6 +146,14 @@ pub fn response_from_responses(
     let mut images = Vec::new();
     let mut has_tools = false;
     for item in items {
+        let commentary = (context.flavor == CompatFlavor::Claude).then(|| super::commentary::item(item)).flatten();
+        let item = commentary.as_ref().unwrap_or(item);
+        let search_call = if context.flavor == CompatFlavor::Claude {
+            super::tool_search::function_call(item)?
+        } else {
+            None
+        };
+        let item = search_call.as_ref().unwrap_or(item);
         match item["type"].as_str().unwrap_or("") {
             "message" => {
                 for content in item["content"].as_array().into_iter().flatten() {
@@ -181,9 +191,9 @@ pub fn response_from_responses(
                         .join("");
                 }
                 let signature = item["encrypted_content"].as_str().unwrap_or("");
-                if !summary.is_empty()
-                    || (context.flavor == CompatFlavor::Claude && !signature.is_empty())
-                {
+                if context.flavor == CompatFlavor::Claude && summary.is_empty() && !signature.is_empty() {
+                    parts.push(json!({"type":"redacted_thinking","data":signature}));
+                } else if !summary.is_empty() {
                     thinking.push_str(&summary);
                     parts.push(match context.flavor {
                         CompatFlavor::Claude => {
@@ -232,6 +242,7 @@ pub fn response_from_responses(
                 }
             }
             "file_search_call" | "code_interpreter_call" | "mcp_list_tools" | "mcp_call" => {}
+            "tool_search_call" | "tool_search_output" if context.flavor == CompatFlavor::Claude => {}
             _ => {
                 return Err(upstream(
                     "This Responses output item is not representable in the client protocol",
@@ -304,17 +315,6 @@ pub fn models(value: &Value, flavor: CompatFlavor) -> Result<Value, ServiceError
             json!({"data":result,"has_more":false,"first_id":data.first().and_then(|v|v.get("id")),"last_id":data.last().and_then(|v|v.get("id"))})
         }
         _ => json!({"models":result}),
-    })
-}
-#[cfg(test)]
-pub fn count_tokens_response(value: &Value, flavor: CompatFlavor) -> Result<Value, ServiceError> {
-    let tokens = value["input_tokens"]
-        .as_u64()
-        .ok_or_else(|| upstream("Upstream token count is missing input_tokens"))?;
-    Ok(match flavor {
-        CompatFlavor::Claude => json!({"input_tokens":tokens}),
-        CompatFlavor::Gemini => json!({"totalTokens":tokens}),
-        CompatFlavor::Ollama => json!({"prompt_eval_count":tokens}),
     })
 }
 pub fn ollama_show(model: &Value) -> Result<Value, ServiceError> {

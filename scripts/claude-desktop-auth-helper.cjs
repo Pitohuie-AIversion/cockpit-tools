@@ -27,6 +27,7 @@ const cookieFile = args['cookie-file'];
 const startUrl = args.url || 'https://claude.ai/';
 const mode = args.mode || 'auth';
 const probeTimeoutMs = Number.parseInt(args['probe-timeout-ms'] || '15000', 10);
+const hiddenProbe = mode === 'probe' || mode === 'cookie_probe';
 
 if (!userDataDir || !statusFile || !exportFile) {
   console.error('Missing required args: --user-data-dir, --status-file, --export-file');
@@ -41,7 +42,13 @@ app.setName('Cockpit Claude Auth');
 app.setPath('userData', userDataDir);
 app.setPath('logs', path.join(userDataDir, 'Logs'));
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
-if (process.platform === 'darwin' && (mode === 'probe' || mode === 'cookie_probe') && app.dock) {
+if (hiddenProbe) {
+  // The owning Cockpit process may exit before it can stop its Electron child.
+  const lifetime = setTimeout(() => app.exit(1), 30_000);
+  lifetime.unref();
+  app.once('will-quit', () => clearTimeout(lifetime));
+}
+if (process.platform === 'darwin' && hiddenProbe && app.dock) {
   app.dock.hide();
 }
 
@@ -110,6 +117,7 @@ function loadUrlWithTimeout(win, url, timeoutMs) {
 
 let cachedWebProfile = null;
 let cachedWebProfileKey = '';
+let webProfileRequestId = 0;
 
 function cookieHeader(cookies) {
   return cookies
@@ -166,6 +174,7 @@ async function fetchClaudeWebProfileInPage(webContents, lastActiveOrg) {
       const result = {
         version: 1,
         fetchContext: 'page',
+        lastActiveOrg,
         fetchedAt: new Date().toISOString(),
         endpoints: {},
       };
@@ -177,6 +186,7 @@ async function fetchClaudeWebProfileInPage(webContents, lastActiveOrg) {
             method: 'GET',
             credentials: 'include',
             redirect: 'follow',
+            signal: AbortSignal.timeout(10000),
             referrer: options.referrer || 'https://claude.ai/',
             headers: {
               accept: 'application/json',
@@ -234,32 +244,57 @@ function cookieUrl(cookie) {
   return `https://${domain}${cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`}`;
 }
 
+function cookieSetDetails(cookie) {
+  const name = String(cookie.name);
+  const domain = String(cookie.domain || '').trim();
+  const hostPrefixed = name.startsWith('__Host-');
+  const imported = {
+    url: cookieUrl(cookie),
+    name,
+    value: String(cookie.value),
+    // `__Host-` cookies must be host-only, on "/" and secure, or Chromium
+    // rejects them (EXCLUDE_INVALID_PREFIX).
+    path: hostPrefixed ? '/' : cookie.path || '/',
+    secure: hostPrefixed || name.startsWith('__Secure-') || cookie.secure !== false,
+    httpOnly: Boolean(cookie.httpOnly),
+  };
+  // Exported cookies carry Chromium's host_key: ".claude.ai" for domain
+  // cookies and "claude.ai" for host-only ones. Passing a domain always makes
+  // a domain cookie, so only pass it for real domain cookies.
+  if (!hostPrefixed && domain.startsWith('.')) {
+    imported.domain = domain;
+  }
+  if (cookie.expirationDate) {
+    imported.expirationDate = Number(cookie.expirationDate);
+  }
+  if (cookie.sameSite && cookie.sameSite !== 'unspecified') {
+    imported.sameSite = cookie.sameSite;
+  }
+  return imported;
+}
+
 async function importCookiesFromFile(file) {
   if (!file) {
     throw new Error('missing --cookie-file');
   }
   const payload = readJsonFile(file);
   const cookies = Array.isArray(payload.cookies) ? payload.cookies : [];
+  const skipped = [];
   for (const cookie of cookies) {
     if (!cookie || !cookie.name || !cookie.value || !isClaudeCookie(cookie)) {
       continue;
     }
-    const imported = {
-      url: cookieUrl(cookie),
-      name: String(cookie.name),
-      value: String(cookie.value),
-      domain: cookie.domain || undefined,
-      path: cookie.path || '/',
-      secure: cookie.secure !== false,
-      httpOnly: Boolean(cookie.httpOnly),
-    };
-    if (cookie.expirationDate) {
-      imported.expirationDate = Number(cookie.expirationDate);
+    // One cookie Chromium refuses must not stop the rest (sessionKey,
+    // lastActiveOrg) from being imported.
+    try {
+      await session.defaultSession.cookies.set(cookieSetDetails(cookie));
+    } catch {
+      // Electron errors may contain the full cookie. Only report the rejected name.
+      skipped.push(cookie.name);
     }
-    if (cookie.sameSite && cookie.sameSite !== 'unspecified') {
-      imported.sameSite = cookie.sameSite;
-    }
-    await session.defaultSession.cookies.set(imported);
+  }
+  if (skipped.length > 0) {
+    console.error(`[cookie_probe] skipped cookies: ${skipped.join('; ')}`);
   }
 }
 
@@ -269,6 +304,7 @@ async function fetchClaudeWebProfileWithCookies(cookies, pageContextError) {
   const result = {
     version: 1,
     fetchContext: 'cookie',
+    lastActiveOrg,
     fetchedAt: new Date().toISOString(),
     endpoints: {},
   };
@@ -294,10 +330,11 @@ async function fetchClaudeWebProfileWithCookies(cookies, pageContextError) {
       '/app_start?statsig_hashing_algorithm=djb2&growthbook_format=sdk&include_system_prompts=false';
     await fetchEndpoint('bootstrapAppStart', bootstrapUrl, orgHeaders);
     const orgBase = `https://claude.ai/api/organizations/${encodeURIComponent(lastActiveOrg)}`;
+    // Keep the default `https://claude.ai/` referer: Cloudflare challenges these
+    // endpoints when a non-browser client claims to come from /settings/usage.
     const usageHeaders = {
       ...orgHeaders,
       origin: 'https://claude.ai',
-      referer: 'https://claude.ai/settings/usage',
     };
     await fetchEndpoint('organizationUsage', `${orgBase}/usage`, usageHeaders);
     await fetchEndpoint('subscriptionDetails', `${orgBase}/subscription_details`, usageHeaders);
@@ -331,24 +368,40 @@ async function fetchClaudeWebProfile(cookies, webContents) {
 }
 
 async function writeStatus(status, extra = {}, webContents = null, options = {}) {
-  const cookies = await readClaudeCookies().catch(() => []);
-  const sessionKey = findCookie(cookies, 'sessionKey');
+  const cookies = await readClaudeCookies().catch(() => null);
+  if (!cookies) return false;
+  const sessionKey = ['sessionKey', 'sessionKeyV3', 'sessionKeyV2']
+    .map((name) => findCookie(cookies, name)).find(Boolean);
   const lastActiveOrg = findCookie(cookies, 'lastActiveOrg');
   const authenticated = Boolean(sessionKey && lastActiveOrg && isUuid(lastActiveOrg.value));
   const profileKey = authenticated ? `${sessionKey.value}:${lastActiveOrg.value}` : '';
-  if (authenticated && !options.skipWebProfile && profileKey !== cachedWebProfileKey) {
+  if (!authenticated) {
+    if (cachedWebProfileKey) {
+      webProfileRequestId += 1;
+      if (mode === 'auth') fs.rmSync(exportFile, { force: true });
+    }
+    cachedWebProfileKey = '';
+    cachedWebProfile = null;
+  } else if (!options.skipWebProfile && profileKey !== cachedWebProfileKey) {
     cachedWebProfileKey = profileKey;
-    cachedWebProfile = await fetchClaudeWebProfile(cookies, webContents).catch((error) => ({
+    cachedWebProfile = null;
+    const requestId = ++webProfileRequestId;
+    const loadProfile = fetchClaudeWebProfile(cookies, webContents).catch((error) => ({
       version: 1,
       fetchedAt: new Date().toISOString(),
       errors: {
         profile: String(error && error.message ? error.message : error),
       },
     }));
-  }
-  if (!authenticated) {
-    cachedWebProfileKey = '';
-    cachedWebProfile = null;
+    if (options.onProfileReady) {
+      void loadProfile.then((profile) => {
+        if (requestId !== webProfileRequestId) return;
+        cachedWebProfile = profile;
+        options.onProfileReady();
+      });
+    } else {
+      cachedWebProfile = await loadProfile;
+    }
   }
   const webProfile = authenticated ? cachedWebProfile : null;
   const payload = {
@@ -378,7 +431,22 @@ async function writeStatus(status, extra = {}, webContents = null, options = {})
 
 app.whenReady().then(async () => {
   if (mode === 'cookie_probe') {
-    await importCookiesFromFile(cookieFile);
+    try {
+      await importCookiesFromFile(cookieFile);
+    } catch (error) {
+      // Report and exit instead of leaving the hidden window running until
+      // Cockpit's wait times out.
+      writeJsonAtomic(statusFile, {
+        version: 1,
+        status: 'probe_error',
+        authenticated: false,
+        exportedAt: new Date().toISOString(),
+        userDataDir,
+        error: String(error && error.message ? error.message : error),
+      });
+      app.quit();
+      return;
+    }
     await writeStatus('starting', {}, null, { skipWebProfile: true });
 
     const probeWin = new BrowserWindow({
@@ -439,7 +507,7 @@ app.whenReady().then(async () => {
           webSecurity: true,
         },
       });
-      await probeWin.loadURL(startUrl);
+      await loadUrlWithTimeout(probeWin, startUrl, probeTimeoutMs);
     } catch (error) {
       lastError = String(error && error.message ? error.message : error);
     }
@@ -513,35 +581,54 @@ app.whenReady().then(async () => {
     return { action: 'deny' };
   });
 
+  let pendingStatus = null;
+  let refreshing = false;
+  let closing = false;
+  const cookies = session.defaultSession.cookies;
+  function queueStatus(status = 'running', extra = {}) {
+    if (closing) return;
+    pendingStatus = { status, extra };
+    if (refreshing) return;
+    refreshing = true;
+    setImmediate(async () => {
+      try {
+        while (pendingStatus && !closing) {
+          const next = pendingStatus;
+          pendingStatus = null;
+          const contents = win.webContents;
+          const authenticated = await writeStatus(next.status, {
+            url: contents.isDestroyed() ? null : contents.getURL(),
+            ...next.extra,
+          }, contents, { onProfileReady: queueStatus }).catch(() => false);
+          if (authenticated && !win.isDestroyed()) {
+            win.setTitle('Claude Login - authenticated');
+          }
+        }
+      } finally {
+        refreshing = false;
+      }
+    });
+  }
+
+  const onCookieChanged = (_, cookie) => {
+    if (isClaudeCookie(cookie)) queueStatus();
+  };
+  cookies.on('changed', onCookieChanged);
   win.on('closed', () => {
-    writeStatus('closed').finally(() => app.quit());
+    closing = true;
+    cookies.removeListener('changed', onCookieChanged);
+    app.quit();
   });
+  win.webContents.on('did-navigate', (_, url) => queueStatus('running', { url }));
+  win.webContents.on('did-navigate-in-page', (_, url, isMainFrame) => {
+    if (isMainFrame) queueStatus('running', { url });
+  });
+  win.webContents.on('did-fail-load', (_, errorCode, errorDescription, url, isMainFrame) => {
+    if (isMainFrame) queueStatus('load_error', { errorCode, errorDescription, url });
+  });
+  win.webContents.on('did-finish-load', () => queueStatus('loaded'));
 
-  win.webContents.on('did-navigate', (_, url) => {
-    writeStatus('running', { url }, win.webContents).catch(() => {});
-  });
-  win.webContents.on('did-navigate-in-page', (_, url) => {
-    writeStatus('running', { url }, win.webContents).catch(() => {});
-  });
-  win.webContents.on('did-fail-load', (_, errorCode, errorDescription, validatedUrl) => {
-    writeStatus('load_error', { errorCode, errorDescription, url: validatedUrl }, win.webContents).catch(() => {});
-  });
-  win.webContents.on('did-finish-load', () => {
-    writeStatus('loaded', { url: win.webContents.getURL() }, win.webContents).catch(() => {});
-  });
-
-  await win.loadURL(startUrl);
-
-  const interval = setInterval(async () => {
-    const authenticated = await writeStatus('running', {
-      url: win.webContents.isDestroyed() ? null : win.webContents.getURL(),
-    }, win.webContents).catch(() => false);
-    if (authenticated && !win.isDestroyed()) {
-      win.setTitle('Claude Login - authenticated');
-    }
-  }, 1500);
-
-  app.on('before-quit', () => clearInterval(interval));
+  void win.loadURL(startUrl).catch(() => {});
 });
 
 app.on('window-all-closed', () => app.quit());

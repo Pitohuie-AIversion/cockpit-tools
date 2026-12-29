@@ -1,3 +1,7 @@
+import type { CodexInstanceModelRouting, InstanceLaunchMode } from '../types/instance';
+import type { CodexLocalAccessOAuthQuotaReserve } from '../types/codexLocalAccess';
+import type { PendingCodexSwitch } from '../services/codexInstanceService';
+
 export const CODEX_OPEN_ADD_ACCOUNT_EVENT = 'codex-open-add-account';
 export const CODEX_SUITE_ENSURE_MOUNTED_EVENT = 'codex-suite-ensure-mounted';
 
@@ -12,16 +16,23 @@ export type CodexAddAccountTab =
 export type CodexOAuthBindingRetryDetail = {
   targetKind: 'local_access' | 'api_key_account';
   targetAccountId?: string;
-  quotaReserve?: { hourlyPercent: number; weeklyPercent: number } | null;
+  quotaReserve?: CodexLocalAccessOAuthQuotaReserve | null;
 };
 
 export type CodexOpenAddAccountDetail = {
   autoJoinApiService?: boolean;
   targetAccountId?: string;
   retrySwitchAfterOAuth?: boolean;
+  /** A provider can use a different account for OAuth than the requested switch. */
+  retrySwitchAccountId?: string;
+  retrySwitchLaunchMode?: InstanceLaunchMode;
+  retrySwitchModelRouting?: CodexInstanceModelRouting;
   retrySwitchLaunchAfterSwitch?: boolean;
   retryInstanceLaunchAfterOAuth?: boolean;
   retryInstanceId?: string;
+  /** 重新授权成功后继续原实例启动事务所需的完整启动意图。 */
+  retryInstanceLaunchPendingSwitch?: PendingCodexSwitch;
+  retryInstanceExpectedSwitchBinding?: string;
   retryOAuthBinding?: CodexOAuthBindingRetryDetail;
   tab?: CodexAddAccountTab;
 };
@@ -45,6 +56,9 @@ export function requestCodexOpenAddAccount(detail: CodexOpenAddAccountDetail = {
       : undefined;
   const retryInstanceLaunchAfterOAuth = detail.retryInstanceLaunchAfterOAuth === true;
   const retryInstanceId = detail.retryInstanceId?.trim() || undefined;
+  const retryInstanceLaunchPendingSwitch = detail.retryInstanceLaunchPendingSwitch
+    ? { ...detail.retryInstanceLaunchPendingSwitch }
+    : undefined;
   const retryOAuthBinding = detail.retryOAuthBinding
     ? {
         targetKind: detail.retryOAuthBinding.targetKind,
@@ -57,9 +71,14 @@ export function requestCodexOpenAddAccount(detail: CodexOpenAddAccountDetail = {
     autoJoinApiService,
     targetAccountId,
     retrySwitchAfterOAuth,
+    retrySwitchAccountId: detail.retrySwitchAccountId?.trim() || undefined,
+    retrySwitchLaunchMode: detail.retrySwitchLaunchMode,
+    retrySwitchModelRouting: detail.retrySwitchModelRouting,
     retrySwitchLaunchAfterSwitch,
     retryInstanceLaunchAfterOAuth,
     retryInstanceId,
+    retryInstanceLaunchPendingSwitch,
+    retryInstanceExpectedSwitchBinding: detail.retryInstanceExpectedSwitchBinding,
     retryOAuthBinding,
     tab,
   } satisfies CodexOpenAddAccountDetail;

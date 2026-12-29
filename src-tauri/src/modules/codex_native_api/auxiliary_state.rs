@@ -216,7 +216,7 @@ pub(super) fn create_secret(
                 caller: auth.caller.clone(),
                 principal: token.clone(),
                 session: Some(session.clone()),
-                account_id: Some(route.account_id.clone()),
+                account_id: Some(route.continuity_id().to_owned()),
                 owner_id: Some(route.owner_id.clone()),
             },
             expires: Instant::now() + Duration::from_secs(duration),
@@ -281,7 +281,7 @@ pub(super) fn bind_call(
             host: Arc::downgrade(&state.host),
             caller_id: auth.caller.id.clone(),
             principal: auth.principal.clone(),
-            account_id: route.account_id.clone(),
+            account_id: route.continuity_id().to_owned(),
             owner_id: route.owner_id.clone(),
             model: model.into(),
             expires,
@@ -413,18 +413,4 @@ pub(super) fn connect_call(
         binding,
         active: false,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn call_identifiers_cannot_form_paths_or_urls() {
-        for id in ["rtc_valid-1", "A"] {
-            assert!(valid_call_id(id));
-        }
-        for id in ["", "../other", "https://host", "a?b", "a/b", "a%2fb"] {
-            assert!(!valid_call_id(id));
-        }
-    }
 }

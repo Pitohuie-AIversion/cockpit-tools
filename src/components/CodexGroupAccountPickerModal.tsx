@@ -1,10 +1,12 @@
+import { DialogSurface } from './DialogFrame';
+import { ModalErrorMessage } from "./ModalErrorMessage";
+import { useDialogSession } from "../hooks/useDialogSession";
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { FolderPlus, Search, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { CodexAccount } from '../types/codex'
 import type { CodexAccountGroup } from '../services/codexAccountGroupService'
 import { buildCodexAccountPresentation } from '../presentation/platformAccountPresentation'
-import { useEscClose } from '../hooks/useEscClose'
 import './GroupAccountPickerModal.css'
 
 interface CodexGroupAccountPickerModalProps {
@@ -27,20 +29,17 @@ export function CodexGroupAccountPickerModal({
   onConfirm,
 }: CodexGroupAccountPickerModalProps) {
   const { t } = useTranslation()
-  useEscClose(isOpen, onClose)
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null)
 
-  useEffect(() => {
-    if (!isOpen || !targetGroup) return
+  useDialogSession(isOpen && targetGroup ? targetGroup.id : null, () => {
     setQuery('')
-    const validIds = new Set(accounts.map((a) => a.id))
-    setSelected(new Set((targetGroup.accountIds || []).filter((id) => validIds.has(id))))
+    setSelected(new Set(targetGroup?.accountIds ?? []))
     setError('')
-  }, [isOpen, targetGroup, accounts])
+  })
 
   const groupsByAccountId = useMemo(() => {
     const result = new Map<string, CodexAccountGroup[]>()
@@ -149,9 +148,9 @@ export function CodexGroupAccountPickerModal({
 
   return (
     <div className="modal-overlay">
-      <div className="modal group-account-picker-modal" onClick={(event) => event.stopPropagation()}>
+      <DialogSurface onDismiss={onClose} aria-labelledby="codex-add-account-group-title" className="modal group-account-picker-modal" onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
-          <h2 className="group-account-picker-title">
+          <h2 id="codex-add-account-group-title" className="group-account-picker-title">
             <FolderPlus size={18} />
             <span>{t('accounts.groups.addAccounts')}</span>
             <span className="group-account-picker-target">{targetGroup.name}</span>
@@ -247,7 +246,7 @@ export function CodexGroupAccountPickerModal({
             )}
           </div>
 
-          {error && <div className="group-account-error">{error}</div>}
+          <ModalErrorMessage message={error} className="group-account-error" />
         </div>
 
         <div className="modal-footer group-account-picker-footer">
@@ -262,7 +261,7 @@ export function CodexGroupAccountPickerModal({
             {saving ? t('common.saving') : `${t('common.save', '保存')} (${selected.size})`}
           </button>
         </div>
-      </div>
+      </DialogSurface>
     </div>
   )
 }

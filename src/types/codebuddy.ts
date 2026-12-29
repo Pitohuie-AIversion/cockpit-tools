@@ -119,6 +119,8 @@ export interface CheckinStatusResponse {
 
 export interface CheckinResponse {
   success: boolean;
+  already_claimed?: boolean;
+  warning?: string | null;
   message?: string | null;
   reward?: Record<string, unknown> | null;
   credit?: number | null;
@@ -140,3 +142,5 @@ export function getCheckinStreak(account: CodebuddyCnAccount): number | null {
 export function getLastCheckinTime(account: CodebuddyCnAccount): number | null {
   return account.last_checkin_time ?? null;
 }
+
+export { resolveCodebuddySuiteTierBadgeClass as getCodebuddyTierBadgeClass } from './codebuddy-suite';

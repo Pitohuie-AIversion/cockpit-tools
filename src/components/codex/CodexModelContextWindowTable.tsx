@@ -13,7 +13,10 @@ interface CodexModelContextWindowTableProps {
   visionStates?: Record<string, boolean>;
   visionDefault?: boolean;
   onVisionChange?: (model: string, value: boolean) => void;
+  audioStates?: Record<string, boolean>;
+  onAudioChange?: (model: string, value: boolean) => void;
   disabled?: boolean;
+  invalidModel?: string;
 }
 
 /** 与 Codex「上下文与压缩阈值」保持一致的上下文预设。 */
@@ -38,7 +41,10 @@ export function CodexModelContextWindowTable({
   visionStates,
   visionDefault = false,
   onVisionChange,
+  audioStates,
+  onAudioChange,
   disabled = false,
+  invalidModel,
 }: CodexModelContextWindowTableProps) {
   const { t } = useTranslation();
   // 「自定义」是显式选择：空值时无法从值本身推断，需要单独记一份，否则会立刻回落到「跟随官方」。
@@ -46,7 +52,18 @@ export function CodexModelContextWindowTable({
   if (models.length === 0) return null;
   const showContext = showContextWindow;
   const showVision = typeof onVisionChange === "function";
+  const showAudio = typeof onAudioChange === "function";
   const visionLabel = t("codex.modelProviders.vision.allModels", "图片输入");
+  const audioLabel = t("codex.modelProviders.fields.audioInput");
+  const inputSwitch = (model: string, label: string, checked: boolean,
+    onToggle: (model: string, value: boolean) => void) => (
+    <label className="api-model-vision-toggle" title={label}>
+      <input type="checkbox" checked={checked} disabled={disabled}
+        aria-label={model + " " + label}
+        onChange={(event) => onToggle(model.trim().toLowerCase(), event.target.checked)} />
+      <span className="api-model-vision-switch" />
+    </label>
+  );
   const presetOptions = [
     {
       value: "official",
@@ -54,26 +71,27 @@ export function CodexModelContextWindowTable({
     },
     { value: "preset_516k", label: "516K" },
     { value: "preset_1m", label: "1M" },
-    { value: "custom", label: t("codex.api.modelCatalog.contextCustom", "自定义") },
+    { value: "custom", label: t("codex.experimentalModelCatalog.models.contextCustomShort", "自定义") },
   ];
 
   return (
     <div
       className={`api-model-context-window-panel ${
         showVision ? "with-vision" : ""
-      } ${showContext ? "" : "no-context"}`}
+      } ${showAudio ? "with-audio" : ""} ${showContext ? "" : "no-context"}`}
     >
       <div className="api-model-context-window-head">
-        <span>{t("codex.api.modelCatalog.modelColumn", "模型")}</span>
+        <span>{t("common.codexUsage.model", "模型")}</span>
         {showContext ? (
           <span>
-            {t("codex.api.modelCatalog.contextWindow", "上下文")}
+            {t("codex.experimentalModelCatalog.models.contextWindow", "上下文")}
             <em className="api-model-context-window-optional">
-              {t("codex.api.modelCatalog.contextWindowOptional", "可选")}
+              {t("instances.form.optional", "可选")}
             </em>
           </span>
         ) : null}
-        {showVision ? <span>{visionLabel}</span> : null}
+        {showVision && <span title={visionLabel}>{visionLabel}</span>}
+        {showAudio && <span title={audioLabel}>{audioLabel}</span>}
       </div>
       <div className="api-model-context-window-rows">
         {models.map((model) => {
@@ -118,7 +136,7 @@ export function CodexModelContextWindowTable({
                     className="api-model-context-window-select"
                     disabled={disabled}
                     ariaLabel={`${model} ${t(
-                      "codex.api.modelCatalog.contextWindow",
+                      "codex.experimentalModelCatalog.models.contextWindow",
                       "上下文",
                     )}`}
                     menuPlacement="up"
@@ -127,32 +145,22 @@ export function CodexModelContextWindowTable({
                     <input
                       type="text"
                       inputMode="numeric"
+                      aria-invalid={invalidModel === model || undefined}
                       className="form-input"
                       value={value}
                       onChange={(event) => onChange(model, event.target.value)}
                       disabled={disabled}
                       aria-label={`${model} ${t(
-                        "codex.api.modelCatalog.contextWindow",
+                        "codex.experimentalModelCatalog.models.contextWindow",
                         "上下文",
                       )}`}
                     />
                   ) : null}
                 </div>
               ) : null}
-              {showVision ? (
-                <label className="api-model-vision-toggle">
-                  <input
-                    type="checkbox"
-                    checked={resolveProviderModelVisionState(model, visionStates, visionDefault)}
-                    onChange={(event) =>
-                      onVisionChange?.(model.trim().toLowerCase(), event.target.checked)
-                    }
-                    disabled={disabled}
-                    aria-label={`${model} ${visionLabel}`}
-                  />
-                  <span className="api-model-vision-switch" />
-                </label>
-              ) : null}
+              {showVision && inputSwitch(model, visionLabel,
+                resolveProviderModelVisionState(model, visionStates, visionDefault), onVisionChange)}
+              {showAudio && inputSwitch(model, audioLabel, audioStates?.[model.trim().toLowerCase()] === true, onAudioChange)}
             </div>
           );
         })}

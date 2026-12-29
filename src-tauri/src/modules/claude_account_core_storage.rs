@@ -3,11 +3,17 @@
 use crate::models::claude::{
     ClaudeAccount, ClaudeAccountIndex, ClaudeAuthMode, ClaudeDesktopGatewayModel,
     ClaudeDesktopGatewayModelMapping, ClaudeDesktopGatewayModelsResult,
-    ClaudeDesktopLoginStartResponse, ClaudeOAuthStartResponse, ClaudeQuota, ClaudeQuotaErrorInfo,
+    ClaudeDesktopLoginStartResponse, ClaudeQuota, ClaudeQuotaErrorInfo,
 };
 use crate::modules::{account, atomic_write, logger};
 #[cfg(target_os = "macos")]
 use aes::Aes128;
+#[cfg(target_os = "windows")]
+use aes_gcm::aead::generic_array::GenericArray as AesGcmGenericArray;
+#[cfg(target_os = "windows")]
+use aes_gcm::aead::Aead as AesGcmAead;
+#[cfg(target_os = "windows")]
+use aes_gcm::{Aes256Gcm, KeyInit as AesGcmKeyInit, Nonce as AesGcmNonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 #[cfg(target_os = "macos")]
@@ -33,19 +39,18 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use url::{form_urlencoded, Url};
+#[cfg(target_os = "windows")]
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
+#[cfg(target_os = "windows")]
+use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 
 const ACCOUNTS_INDEX_FILE: &str = "claude_accounts.json";
 const ACCOUNTS_DIR: &str = "claude_accounts";
-const CLAUDE_OAUTH_AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
-const CLAUDE_OAUTH_MANUAL_REDIRECT_URL: &str = "https://platform.claude.com/oauth/code/callback";
 const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-const CLAUDE_OAUTH_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_TOKEN_EXPIRY_BUFFER_MS: i64 = 5 * 60 * 1000;
-const CLAUDE_OAUTH_TIMEOUT_SECONDS: i64 = 600;
-const CLAUDE_OAUTH_STATE_FILE: &str = "claude_oauth_pending.json";
 const CLAUDE_CODE_CREDENTIALS_FILE: &str = ".credentials.json";
 const CLAUDE_CODE_CONFIG_FILE: &str = ".config.json";
 const CLAUDE_CODE_GLOBAL_CONFIG_FILE: &str = ".claude.json";
@@ -65,16 +70,9 @@ const CLAUDE_CODE_API_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "CLAUDE_CODE_ATTRIBUTION_HEADER",
 ];
-const CLAUDE_OAUTH_SCOPES: [&str; 6] = [
-    "org:create_api_key",
-    "user:profile",
-    "user:inference",
-    "user:sessions:claude_code",
-    "user:mcp_servers",
-    "user:file_upload",
-];
+
 const CLAUDE_DESKTOP_LOGIN_STATE_FILE: &str = "claude_desktop_login_pending.json";
-const CLAUDE_DESKTOP_PROFILES_DIR: &str = "claude_desktop_profiles";
+pub(crate) const CLAUDE_DESKTOP_PROFILES_DIR: &str = "claude_desktop_profiles";
 const CLAUDE_DESKTOP_LOGIN_DIR: &str = "claude_desktop_login";
 const CLAUDE_DESKTOP_CONFIG_FILE_NAME: &str = "claude_desktop_config.json";
 const CLAUDE_DESKTOP_CONFIG_LIBRARY_DIR: &str = "configLibrary";
@@ -90,6 +88,7 @@ const CLAUDE_DESKTOP_BUNDLE_ID_MACOS: &str = "com.anthropic.claudefordesktop";
 const CLAUDE_DESKTOP_LOGIN_TIMEOUT_SECONDS: i64 = 30 * 60;
 const CLAUDE_DESKTOP_AUTH_EXPORT_WAIT_SECONDS: u64 = 8;
 const CLAUDE_DESKTOP_HIDDEN_PROBE_COOLDOWN_SECONDS: u64 = 10 * 60;
+const CLAUDE_DESKTOP_HIDDEN_PROBE_FAILURE_COOLDOWN_SECONDS: u64 = 30;
 const CLAUDE_DESKTOP_REQUIRED_COOKIE_NAMES: &[&str] = &["sessionKey", "lastActiveOrg"];
 const CHROMIUM_EPOCH_OFFSET_MS: i64 = 11_644_473_600_000;
 const CLAUDE_DESKTOP_LOCAL_PROFILE_MAX_FILES: usize = 600;
@@ -105,6 +104,24 @@ const CLAUDE_DESKTOP_PROFILE_ITEMS: &[&str] = &[
     "Preferences",
     "Cookies",
     "Cookies-journal",
+    "Cookies-wal",
+    "Cookies-shm",
+    #[cfg(target_os = "windows")]
+    "Default/Cookies",
+    #[cfg(target_os = "windows")]
+    "Default/Cookies-journal",
+    #[cfg(target_os = "windows")]
+    "Default/Cookies-wal",
+    #[cfg(target_os = "windows")]
+    "Default/Cookies-shm",
+    #[cfg(target_os = "windows")]
+    "Default/Network/Cookies",
+    #[cfg(target_os = "windows")]
+    "Default/Network/Cookies-journal",
+    #[cfg(target_os = "windows")]
+    "Default/Network/Cookies-wal",
+    #[cfg(target_os = "windows")]
+    "Default/Network/Cookies-shm",
     "Network",
     "DIPS",
     "DIPS-wal",
@@ -117,19 +134,27 @@ const CLAUDE_DESKTOP_PROFILE_ITEMS: &[&str] = &[
     "Service Worker",
     "ant-did",
     "config.json",
+    "config.json.bak",
     CLAUDE_DESKTOP_CONFIG_FILE_NAME,
 ];
 static CLAUDE_ACCOUNT_INDEX_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
-static CLAUDE_PENDING_OAUTH_LOGIN: std::sync::LazyLock<Mutex<Option<PendingClaudeOAuthState>>> =
-    std::sync::LazyLock::new(|| Mutex::new(None));
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) static CLAUDE_DESKTOP_SWITCH_LOCK: Mutex<()> = Mutex::new(());
 static CLAUDE_PENDING_DESKTOP_LOGIN: std::sync::LazyLock<
     Mutex<Option<PendingClaudeDesktopLoginState>>,
 > = std::sync::LazyLock::new(|| Mutex::new(None));
 static CLAUDE_DESKTOP_ELECTRON_RUNTIME_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
-static CLAUDE_DESKTOP_HIDDEN_PROBE_ATTEMPTS: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DesktopHiddenProbeAttempt {
+    attempted_at: Instant,
+    cooldown: Duration,
+}
+
+static CLAUDE_DESKTOP_HIDDEN_PROBE_ATTEMPTS: std::sync::LazyLock<
+    Mutex<HashMap<String, DesktopHiddenProbeAttempt>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static EMAIL_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(r"(?i)[a-z0-9._%+\-]{1,64}@[a-z0-9.\-]{2,253}\.[a-z]{2,24}")
         .expect("valid email regex")
@@ -142,16 +167,6 @@ static UUID_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PendingClaudeOAuthState {
-    login_id: String,
-    state: String,
-    code_verifier: String,
-    auth_url: String,
-    expires_at: i64,
-    cancelled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingClaudeDesktopLoginState {
     login_id: String,
     user_data_dir: PathBuf,
@@ -161,6 +176,8 @@ struct PendingClaudeDesktopLoginState {
     export_file: PathBuf,
     #[serde(default)]
     helper_pid: Option<u32>,
+    #[serde(skip)]
+    helper: Option<DesktopLoginHelper>,
     expires_at: i64,
     cancelled: bool,
 }
@@ -259,11 +276,6 @@ fn generate_random_url_token(byte_len: usize) -> String {
     let mut bytes = vec![0u8; byte_len.max(16)];
     rand::thread_rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn generate_pkce_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    URL_SAFE_NO_PAD.encode(digest)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -371,7 +383,8 @@ fn get_accounts_index_path() -> Result<PathBuf, String> {
 }
 
 pub fn accounts_index_path_string() -> Result<String, String> {
-    Ok(get_accounts_index_path()?.to_string_lossy().to_string())
+    Ok(crate::modules::provider_account_index::storage_path::<ClaudeAccountIndex>(&get_accounts_index_path()?)?
+        .to_string_lossy().into_owned())
 }
 
 fn account_file_path(account_id: &str) -> Result<PathBuf, String> {
@@ -379,44 +392,37 @@ fn account_file_path(account_id: &str) -> Result<PathBuf, String> {
 }
 
 fn load_index() -> Result<ClaudeAccountIndex, String> {
-    let path = get_accounts_index_path()?;
-    if !path.exists() {
-        return Ok(ClaudeAccountIndex::new());
-    }
-    let content =
-        fs::read_to_string(&path).map_err(|e| format!("读取 Claude 账号索引失败: {}", e))?;
-    if content.trim().is_empty() {
-        return Ok(ClaudeAccountIndex::new());
-    }
-    atomic_write::parse_json_with_auto_restore::<ClaudeAccountIndex>(&path, &content)
-        .map_err(|e| format!("解析 Claude 账号索引失败: {}", e))
+    crate::modules::provider_account_index::checked(
+        &get_accounts_index_path()?,
+        crate::modules::provider_index_maintenance::schedule,
+        |_| None,
+        |_| false,
+    )
 }
 
 fn save_index(index: &ClaudeAccountIndex) -> Result<(), String> {
-    let path = get_accounts_index_path()?;
-    let content = serde_json::to_string_pretty(index)
-        .map_err(|e| format!("序列化 Claude 账号索引失败: {}", e))?;
-    atomic_write::write_string_atomic(&path, &content)
+    crate::modules::provider_account_index::save(&get_accounts_index_path()?, index)
 }
 
 fn write_account_file(account: &ClaudeAccount) -> Result<(), String> {
     let path = account_file_path(&account.id)?;
-    let content =
-        crate::modules::secure_account_storage::serialize_account_file("claude", account)?;
-    atomic_write::write_string_atomic(&path, &content)
+    crate::modules::secure_account_storage::write_account_preserving_switch_time(&path, "claude", account)
 }
 
 fn migrate_legacy_apikey_fun_urls(account: &mut ClaudeAccount) -> bool {
     let mut changed = false;
+    if let Some(next) = account.api_base_url.as_deref().and_then(crate::modules::apikey_fun_links::normalize_legacy_apikey_fun_url) {
+        account.api_base_url = Some(next);
+        changed = true;
+    }
     for value in [
-        &mut account.api_base_url,
         &mut account.api_provider_website,
         &mut account.api_provider_api_key_url,
     ] {
         let Some(current) = value.as_deref() else {
             continue;
         };
-        let Some(next) = crate::modules::apikey_fun_links::normalize_legacy_apikey_fun_url(current)
+        let Some(next) = crate::modules::apikey_fun_links::normalize_legacy_website(current)
         else {
             continue;
         };
@@ -481,6 +487,14 @@ fn load_account_file(account_id: &str) -> Option<ClaudeAccount> {
 
 pub fn load_account(account_id: &str) -> Option<ClaudeAccount> {
     load_account_file(account_id)
+}
+
+pub fn touch_last_used(account_id: &str) -> Result<(), String> {
+    let mut account = load_account(account_id)
+        .ok_or_else(|| format!("Account not found: {}", account_id))?;
+    account.last_switched_at = Some(now_ts());
+    save_account_and_index(account)?;
+    Ok(())
 }
 
 pub fn list_accounts() -> Vec<ClaudeAccount> {
@@ -635,6 +649,7 @@ fn merge_desktop_account_fields(base: &ClaudeAccount, incoming: &ClaudeAccount) 
     }
     merged.created_at = merged.created_at.min(incoming.created_at);
     merged.last_used = merged.last_used.max(incoming.last_used);
+    merged.last_switched_at = merged.last_switched_at.max(incoming.last_switched_at);
     merged
 }
 
@@ -713,9 +728,15 @@ fn dedupe_desktop_accounts(accounts: Vec<ClaudeAccount>) -> Result<Vec<ClaudeAcc
             .flatten();
     let mut kept: Vec<ClaudeAccount> = Vec::with_capacity(accounts.len());
     let mut removed_ids = Vec::new();
+    let mut observations = HashMap::new();
+    let mut seen_ids = HashSet::new();
+    let mut snapshots = Vec::new();
     let mut rewired_current: Option<String> = None;
 
     for account in accounts {
+        if !seen_ids.insert(account.id.clone()) {
+            continue;
+        }
         let Some(index) = kept
             .iter()
             .position(|existing| desktop_accounts_same_identity(existing, &account))
@@ -725,6 +746,12 @@ fn dedupe_desktop_accounts(accounts: Vec<ClaudeAccount>) -> Result<Vec<ClaudeAcc
         };
 
         let existing = kept.remove(index);
+        for candidate in [&existing, &account] {
+            if !observations.contains_key(&candidate.id) {
+                let bytes = serde_json::to_vec(candidate).map_err(|error| error.to_string())?;
+                observations.insert(candidate.id.clone(), Sha256::digest(bytes));
+            }
+        }
         let base =
             choose_desktop_duplicate_base(&existing, &account, current_id.as_deref()).clone();
         let other = if base.id == existing.id {
@@ -739,17 +766,7 @@ fn dedupe_desktop_accounts(accounts: Vec<ClaudeAccount>) -> Result<Vec<ClaudeAcc
         if current_id.as_deref() == Some(other.id.as_str()) {
             rewired_current = Some(base.id.clone());
         }
-        remove_desktop_snapshot_if_unused(
-            other_snapshot.as_deref(),
-            merged.desktop_profile_dir.as_deref(),
-        );
-        if merged.desktop_profile_dir.as_deref() != old_base_snapshot.as_deref() {
-            remove_desktop_snapshot_if_unused(
-                old_base_snapshot.as_deref(),
-                merged.desktop_profile_dir.as_deref(),
-            );
-        }
-        delete_account_file_silent(&other.id);
+        snapshots.extend([other.desktop_profile_dir.clone(), old_base_snapshot]);
         removed_ids.push(other.id.clone());
         kept.push(merged);
     }
@@ -758,13 +775,37 @@ fn dedupe_desktop_accounts(accounts: Vec<ClaudeAccount>) -> Result<Vec<ClaudeAcc
         return Ok(kept);
     }
 
-    for account in &kept {
-        write_account_file(account)?;
+    let _lock = CLAUDE_ACCOUNT_INDEX_LOCK.lock().map_err(|_| "无法获取 Claude 账号锁")?;
+    let mut index = load_index()?;
+    let indexed_ids: HashSet<&str> = index.accounts.iter().map(|row| row.id.as_str()).collect();
+    for (id, observed) in &observations {
+        if !indexed_ids.contains(id.as_str()) {
+            return Err("Claude 账号已更新，请重试".into());
+        }
+        let current = load_account_file(id).ok_or("Claude 账号已更新，请重试")?;
+        let bytes = serde_json::to_vec(&current).map_err(|error| error.to_string())?;
+        if &Sha256::digest(bytes) != observed {
+            return Err("Claude 账号已更新，请重试".into());
+        }
     }
-    let mut index = ClaudeAccountIndex::new();
-    index.accounts = kept.iter().map(|account| account.summary()).collect();
+    index.accounts.retain(|row| !observations.contains_key(&row.id));
+    for account in kept.iter().filter(|account| observations.contains_key(&account.id)) {
+        write_account_file(account)?;
+        index.accounts.push(account.summary());
+    }
     index.accounts.sort_by(|a, b| b.last_used.cmp(&a.last_used));
     save_index(&index)?;
+    for id in &removed_ids {
+        delete_account_file_silent(id);
+    }
+    let kept_snapshots: HashSet<&str> = kept.iter().filter_map(|account| {
+        account.desktop_profile_dir.as_deref().map(str::trim)
+    }).collect();
+    for snapshot in snapshots.iter().flatten() {
+        if !kept_snapshots.contains(snapshot.trim()) {
+            remove_desktop_snapshot_if_unused(Some(snapshot), None);
+        }
+    }
     if let Some(next_current) = rewired_current {
         let _ = crate::modules::provider_current_state::set_current_account_id(
             "claude_desktop_account",
@@ -815,6 +856,9 @@ pub fn list_accounts_checked() -> Result<Vec<ClaudeAccount>, String> {
             if slim_claude_account_snapshots(&mut account) {
                 should_save = true;
             }
+            if normalize_cached_desktop_plan_from_raw(&mut account) {
+                should_save = true;
+            }
             if normalize_cached_desktop_quota_from_raw(&mut account) {
                 should_save = true;
             }
@@ -854,20 +898,6 @@ fn save_account_and_index_locked(mut account: ClaudeAccount) -> Result<ClaudeAcc
     index.accounts.sort_by(|a, b| b.last_used.cmp(&a.last_used));
     save_index(&index)?;
     Ok(account)
-}
-
-fn to_oauth_start_response(state: &PendingClaudeOAuthState) -> ClaudeOAuthStartResponse {
-    ClaudeOAuthStartResponse {
-        login_id: state.login_id.clone(),
-        verification_uri: state.auth_url.clone(),
-        expires_in: state
-            .expires_at
-            .saturating_sub(now_ts())
-            .max(0)
-            .try_into()
-            .unwrap_or(0),
-        interval_seconds: 1,
-    }
 }
 
 fn to_desktop_login_start_response(
@@ -1030,6 +1060,11 @@ pub fn get_default_claude_desktop_user_data_dir() -> Result<PathBuf, String> {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(profile) = crate::modules::claude_instance::windows_store_desktop_profile_dir() {
+        return Ok(profile);
+    }
+
     let data_dir = dirs::data_dir().ok_or_else(|| "无法获取系统应用数据目录".to_string())?;
     let standard_dir = data_dir.join("Claude");
     if standard_dir.exists() {
@@ -1044,6 +1079,81 @@ pub fn get_default_claude_desktop_user_data_dir() -> Result<PathBuf, String> {
     }
 
     Ok(standard_dir)
+}
+
+fn candidate_default_claude_desktop_user_data_dirs(exclude_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut raw_candidates = Vec::new();
+    if let Ok(value) = std::env::var("CLAUDE_DESKTOP_USER_DATA_DIR") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            raw_candidates.push(PathBuf::from(trimmed));
+        }
+    } else {
+        if let Ok(default_dir) = get_default_claude_desktop_user_data_dir() {
+            raw_candidates.push(default_dir);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(store_profile) =
+                crate::modules::claude_instance::windows_store_desktop_profile_dir()
+            {
+                raw_candidates.push(store_profile);
+            }
+            if let Some(data_dir) = dirs::data_dir() {
+                raw_candidates.push(data_dir.join("Claude"));
+            }
+            if let Some(store_dir) = find_windows_store_claude_desktop_user_data_dir() {
+                raw_candidates.push(store_dir);
+            }
+            if let Some(local_data_dir) = dirs::data_local_dir() {
+                let claude_data = local_data_dir.join("Claude-Data");
+                if let Ok(entries) = fs::read_dir(&claude_data) {
+                    let mut store_dirs = entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| {
+                            path.is_dir()
+                                && path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .is_some_and(|name| name.starts_with("claude_"))
+                        })
+                        .collect::<Vec<_>>();
+                    store_dirs.sort();
+                    raw_candidates.extend(store_dirs);
+                }
+            }
+        }
+    }
+
+    let excluded_canonical = exclude_dir.and_then(|path| fs::canonicalize(path).ok());
+    let mut seen_keys = HashSet::new();
+    let mut results = Vec::new();
+    for dir in raw_candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Some(excluded) = exclude_dir {
+            if dir == excluded {
+                continue;
+            }
+            if let (Some(left), Ok(right)) = (excluded_canonical.as_ref(), fs::canonicalize(&dir)) {
+                if left == &right {
+                    continue;
+                }
+            }
+        }
+        let dedupe_key = fs::canonicalize(&dir)
+            .unwrap_or_else(|_| dir.clone())
+            .to_string_lossy()
+            .to_string();
+        #[cfg(target_os = "windows")]
+        let dedupe_key = dedupe_key.to_ascii_lowercase();
+        if seen_keys.insert(dedupe_key) {
+            results.push(dir);
+        }
+    }
+    results
 }
 
 #[derive(Debug, Clone)]
@@ -1102,6 +1212,21 @@ fn desktop_gateway_config_paths_from_dirs(
         threep_config_path: threep_dir.join(CLAUDE_DESKTOP_CONFIG_FILE_NAME),
         config_library_dir: threep_dir.join(CLAUDE_DESKTOP_CONFIG_LIBRARY_DIR),
     }
+}
+
+pub(crate) fn relay_gateway_paths() -> Result<Vec<PathBuf>, String> {
+    let mut dirs = vec![get_default_claude_desktop_gateway_config_paths()?.config_library_dir];
+    for instance in crate::modules::claude_instance::load_instance_store()?.instances {
+        let dir = PathBuf::from(instance.user_data_dir);
+        if dir.is_absolute() { dirs.push(dir.join(CLAUDE_DESKTOP_CONFIG_LIBRARY_DIR)); }
+    }
+    let mut paths = Vec::new();
+    for id in desktop_gateway_managed_config_ids()? {
+        if uuid::Uuid::parse_str(&id).is_ok() {
+            paths.extend(dirs.iter().map(|dir| dir.join(format!("{id}.json"))));
+        }
+    }
+    Ok(paths)
 }
 
 fn get_default_claude_desktop_gateway_config_paths(
@@ -1221,7 +1346,7 @@ fn get_claude_code_settings_managed_env_keys_path() -> Result<PathBuf, String> {
     Ok(get_data_dir()?.join(CLAUDE_CODE_SETTINGS_MANAGED_ENV_KEYS_FILE))
 }
 
-fn get_claude_code_global_config_path(config_dir: &Path) -> Result<PathBuf, String> {
+pub(super) fn get_claude_code_global_config_path(config_dir: &Path) -> Result<PathBuf, String> {
     let config_json = config_dir.join(CLAUDE_CODE_CONFIG_FILE);
     if config_json.exists() {
         return Ok(config_json);
@@ -1231,190 +1356,6 @@ fn get_claude_code_global_config_path(config_dir: &Path) -> Result<PathBuf, Stri
     }
     let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
     Ok(home.join(CLAUDE_CODE_GLOBAL_CONFIG_FILE))
-}
-
-fn set_pending_oauth_login(state: Option<PendingClaudeOAuthState>) {
-    if let Ok(mut guard) = CLAUDE_PENDING_OAUTH_LOGIN.lock() {
-        *guard = state.clone();
-    }
-    let result = match state.as_ref() {
-        Some(value) => crate::modules::oauth_pending_state::save(CLAUDE_OAUTH_STATE_FILE, value),
-        None => crate::modules::oauth_pending_state::clear(CLAUDE_OAUTH_STATE_FILE),
-    };
-    if let Err(error) = result {
-        logger::log_warn(&format!(
-            "[Claude OAuth] 持久化 OAuth pending 状态失败，已忽略: {}",
-            error
-        ));
-    }
-}
-
-fn load_pending_oauth_login_from_disk() -> Option<PendingClaudeOAuthState> {
-    match crate::modules::oauth_pending_state::load::<PendingClaudeOAuthState>(
-        CLAUDE_OAUTH_STATE_FILE,
-    ) {
-        Ok(Some(state)) => {
-            if state.cancelled || now_ts() > state.expires_at {
-                let _ = crate::modules::oauth_pending_state::clear(CLAUDE_OAUTH_STATE_FILE);
-                None
-            } else {
-                Some(state)
-            }
-        }
-        Ok(None) => None,
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Claude OAuth] 读取 OAuth pending 状态失败，已忽略: {}",
-                error
-            ));
-            let _ = crate::modules::oauth_pending_state::clear(CLAUDE_OAUTH_STATE_FILE);
-            None
-        }
-    }
-}
-
-fn hydrate_pending_oauth_login_if_missing() {
-    if let Ok(mut guard) = CLAUDE_PENDING_OAUTH_LOGIN.lock() {
-        if guard.is_none() {
-            *guard = load_pending_oauth_login_from_disk();
-        }
-    }
-}
-
-fn get_pending_oauth_login_for(login_id: &str) -> Result<PendingClaudeOAuthState, String> {
-    hydrate_pending_oauth_login_if_missing();
-    let state = CLAUDE_PENDING_OAUTH_LOGIN
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().cloned())
-        .ok_or_else(|| "Claude OAuth 授权流程不存在，请重新开始".to_string())?;
-    if state.login_id != login_id {
-        return Err("Claude OAuth 授权会话已变更，请重新开始".to_string());
-    }
-    if state.cancelled {
-        return Err("Claude OAuth 授权已取消".to_string());
-    }
-    if now_ts() > state.expires_at {
-        clear_pending_oauth_login_if_matches(login_id);
-        return Err("Claude OAuth 授权已超时，请重新开始".to_string());
-    }
-    Ok(state)
-}
-
-fn clear_pending_oauth_login_if_matches(login_id: &str) {
-    let should_clear = CLAUDE_PENDING_OAUTH_LOGIN
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|state| state.login_id == login_id))
-        .unwrap_or(false);
-    if should_clear {
-        set_pending_oauth_login(None);
-    }
-}
-
-fn build_oauth_authorize_url(state: &str, code_challenge: &str) -> Result<String, String> {
-    let mut url = Url::parse(CLAUDE_OAUTH_AUTHORIZE_URL)
-        .map_err(|e| format!("构建 Claude OAuth 授权地址失败: {}", e))?;
-    url.query_pairs_mut()
-        .append_pair("code", "true")
-        .append_pair("client_id", CLAUDE_OAUTH_CLIENT_ID)
-        .append_pair("response_type", "code")
-        .append_pair("redirect_uri", CLAUDE_OAUTH_MANUAL_REDIRECT_URL)
-        .append_pair("scope", &CLAUDE_OAUTH_SCOPES.join(" "))
-        .append_pair("code_challenge", code_challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("state", state);
-    Ok(url.to_string())
-}
-
-fn clean_authorization_code(raw: &str) -> (String, Option<String>) {
-    let mut code = raw.trim();
-    let mut state = None;
-    if let Some((before, after)) = code.split_once('#') {
-        code = before;
-        state = normalize_non_empty(Some(after));
-    }
-    if let Some((before, _after)) = code.split_once('&') {
-        code = before;
-    }
-    (code.trim().to_string(), state)
-}
-
-fn is_claude_oauth_authorize_url(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    (host.eq_ignore_ascii_case("claude.com") || host.eq_ignore_ascii_case("www.claude.com"))
-        && url.path().eq_ignore_ascii_case("/cai/oauth/authorize")
-}
-
-fn oauth_authorize_url_input_error() -> String {
-    "你粘贴的是 OAuth 授权入口链接，不是授权完成后的 code。请先在浏览器完成授权，然后复制最终页面地址或页面显示的 code。".to_string()
-}
-
-fn parse_oauth_callback_input(input: &str) -> Result<(String, Option<String>), String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("授权回调链接或 code 不能为空".to_string());
-    }
-
-    let mut query_like = None;
-    if let Ok(url) = Url::parse(trimmed) {
-        if is_claude_oauth_authorize_url(&url) {
-            return Err(oauth_authorize_url_input_error());
-        }
-        let pairs: std::collections::HashMap<String, String> = url
-            .query_pairs()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        if pairs
-            .get("code")
-            .map(|value| value == "true")
-            .unwrap_or(false)
-            && pairs.get("client_id").is_some()
-        {
-            return Err(oauth_authorize_url_input_error());
-        }
-        if let Some(code) = pairs
-            .get("code")
-            .and_then(|value| normalize_non_empty(Some(value.as_str())))
-        {
-            let (code, state_from_code) = clean_authorization_code(&code);
-            return Ok((code, pairs.get("state").cloned().or(state_from_code)));
-        }
-        if let Some(fragment) = normalize_non_empty(url.fragment()) {
-            query_like = Some(fragment);
-        }
-    } else if trimmed.starts_with("code=")
-        || trimmed.starts_with("state=")
-        || trimmed.contains("&code=")
-        || trimmed.contains("?code=")
-    {
-        query_like = Some(
-            trimmed
-                .split_once('?')
-                .map(|(_, query)| query)
-                .unwrap_or_else(|| trimmed.trim_start_matches('?'))
-                .to_string(),
-        );
-    }
-
-    if let Some(query) = query_like {
-        let pairs: std::collections::HashMap<String, String> =
-            form_urlencoded::parse(query.as_bytes())
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect();
-        if let Some(code) = pairs
-            .get("code")
-            .and_then(|value| normalize_non_empty(Some(value.as_str())))
-        {
-            let (code, state_from_code) = clean_authorization_code(&code);
-            return Ok((code, pairs.get("state").cloned().or(state_from_code)));
-        }
-    }
-
-    let (raw_code, raw_state) = clean_authorization_code(trimmed);
-    let code = normalize_non_empty(Some(raw_code.trim_start_matches("code=")))
-        .ok_or_else(|| "授权 code 不能为空".to_string())?;
-    Ok((code, raw_state))
 }
 
 fn set_pending_desktop_login(state: Option<PendingClaudeDesktopLoginState>) {

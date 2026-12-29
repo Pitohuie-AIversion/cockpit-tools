@@ -2,12 +2,8 @@ import { useTranslation } from 'react-i18next';
 import { PlatformInstancesContent } from '../components/platform/PlatformInstancesContent';
 import { useQoderInstanceStore } from '../stores/useQoderInstanceStore';
 import { useQoderAccountStore } from '../stores/useQoderAccountStore';
-import type { QoderAccount } from '../types/qoder';
-import {
-  getQoderAccountDisplayEmail,
-  getQoderPlanBadge,
-  getQoderUsage,
-} from '../types/qoder';
+import { getQoderAccountDisplayEmail, getQoderUsage, type QoderAccount } from '../types/qoder';
+import { getQoderPlanPresentation } from '../presentation/providerPlanBadge';
 import { usePlatformRuntimeSupport } from '../hooks/usePlatformRuntimeSupport';
 
 interface QoderInstancesContentProps {
@@ -57,12 +53,11 @@ export function QoderInstancesContent({
       fetchAccounts={fetchAccounts}
       renderAccountQuotaPreview={renderQoderQuotaPreview}
       renderAccountBadge={(account) => {
-        const plan = getQoderPlanBadge(account);
-        const normalizedClass = plan.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        return <span className={`instance-plan-badge ${normalizedClass}`}>{plan}</span>;
+        const { label, className } = getQoderPlanPresentation(account);
+        return <span className={`tier-badge account-picker-plan raw-value ${className}`} title={label}>{label}</span>;
       }}
       getAccountSearchText={(account) =>
-        `${getQoderAccountDisplayEmail(account)} ${getQoderPlanBadge(account)}`
+        `${getQoderAccountDisplayEmail(account)} ${getQoderPlanPresentation(account).label}`
       }
       appType="qoder"
       isSupported={isSupportedPlatform}

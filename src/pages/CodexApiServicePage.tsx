@@ -1,21 +1,25 @@
+import { parseModelAliasText, serializeModelAliases } from "../utils/codexServiceModelAliases";
+import { useCodexLocalAccessPortRecovery } from "../components/codex/CodexLocalAccessPortRecovery";
+import { CODEX_REQUEST_LOGS_NAVIGATION, takeCodexRequestLogsNavigation } from "../utils/codexRequestLogsNavigation";
+import { useRefreshSafeDraft, useRefreshSafeRecordDraft } from "../hooks/useRefreshSafeDraft";
+import { useSampledRevision } from "../hooks/useSampledRevision";
+import { budgetDraft, parseBudgetDraft } from '../utils/codexKeyBudget';
+import { parseModelRuleText } from '../utils/codexApiKeyModelRules';
+import { codexServiceOriginalAccounts } from "../utils/chatgptPlanOverview";
+import { codexServiceRelatedEndpointIds } from "../utils/chatgptPlanOverview";
 import {
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
-import {
-  Activity,
-  Image,
-  KeyRound,
-  Users,
-} from "lucide-react";
+import { serviceTabRegistry, type ServiceTab } from "../components/codex/serviceTabRegistry";
 import { listen } from "@tauri-apps/api/event";
+import { subscribeCodexLocalAccessStateUpdates } from "../utils/codexLocalAccessStateUpdates";
+import { subscribeVisibleInterval } from "../utils/mainWindowContentVisibility";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
-import { CodexIcon } from "../components/icons/CodexIcon";
 import {
   findGroupByPlatform,
   resolveGroupChildName,
@@ -23,7 +27,9 @@ import {
 } from "../stores/usePlatformLayoutStore";
 import { getPlatformLabel } from "../utils/platformMeta";
 import { presentWindowsOperationError } from "../utils/windowsOperationDialog";
+import { isCodexLaunchUnconfirmed } from "../utils/codexLaunchConfirmation";
 import { useCodexAccountStore } from "../stores/useCodexAccountStore";
+import { useCodexApiServiceAccounts } from "../hooks/useCodexApiServiceAccounts";
 import {
   reconcileCodexApiKeyScopeAccountIds,
 } from "../utils/codexApiKeyAccountScope";
@@ -38,13 +44,23 @@ import {
   type CodexAccountGroup,
 } from "../services/codexAccountGroupService";
 import type { CodexAccount, CodexApiModelMapping } from "../types/codex";
-import { isCodexApiKeyAccount } from "../types/codex";
+import {
+  isCodexAgentIdentityAccount,
+  isCodexApiKeyAccount,
+  isCodexPendingOAuthAccount,
+  isCodexWebSessionAccount,
+} from "../types/codex";
 import {
   addCodexAccountFromGrok,
   updateCodexAccountApiModelMappings,
 } from "../services/codexService";
 import { parseContextWindowDrafts } from "../utils/codexModelContextWindows";
-import { updateModelPricingDraft, type ModelPricingDraft, type ModelPricingDraftField } from "../utils/codexModelPricingDraft";
+import {
+  formatPriceDraftValue,
+  updateModelPricingDraft,
+  type ModelPricingDraft,
+  type ModelPricingDraftField,
+} from "../utils/codexModelPricingDraft";
 import {
   CODEX_API_SERVICE_BIND_ID,
   type InstanceProfile,
@@ -58,7 +74,6 @@ import type {
   CodexLocalAccessClientBaseUrlHost,
   CodexLocalAccessCollection,
   CodexLocalAccessImageGenerationPolicy,
-  CodexLocalAccessModelAlias,
   CodexLocalAccessModelPricing,
   CodexLocalAccessRequestKind,
   CodexLocalAccessRoutingStrategy,
@@ -70,28 +85,29 @@ import type {
   CodexLocalAccessUsageEventPage,
 } from "../types/codexLocalAccess";
 import { buildCodexAccountPresentation } from "../presentation/platformAccountPresentation";
-import {
-  summarizeCodexQuotaPool,
-} from "../utils/codexQuotaPool";
-import { filterCodexLocalAccessAccountIds } from "../utils/codexLocalAccessAccounts";
+import { saveCodexApiServiceMembers } from "../utils/codexApiServiceMemberSelection";
 import { requestCodexOpenAddAccount } from "../utils/codexAddAccountRequest";
 import { scrollElementTo } from "../utils/reducedMotion";
 import { useCodexAccountOverviewMemberView } from "../hooks/useCodexAccountOverviewMemberView";
-import { useCodexApiKeyInspection } from "../hooks/useCodexApiKeyInspection";
+import { useCodexApiKeyInspection, codexApiKeyInspectionCardId } from "../hooks/useCodexApiKeyInspection";
 import {
   type CodexStatsRangeKey,
   type CodexStatsTimeRange,
 } from "../utils/codexStatsRange";
 import {
-  persistCodexStatsRangeSelection,
-  readCodexStatsRangeSelection,
+  CODEX_API_STATS_RANGE_STORAGE_KEY,
+  serializeCodexStatsRangeSelection,
 } from "../utils/codexStatsRangePreference";
+import { useDurableUiSetting } from "../hooks/useDurableUiSetting";
+import { useCodexStatsRangeSelection } from "../hooks/useCodexStatsRangeSelection";
+import { previewDurableUiSetting } from "../utils/durableUiSettings";
 import "./CodexApiServicePage.css";
 import { CodexApiServiceView } from "./CodexApiServiceView";
+import { useApiServiceAccountMask } from "../components/codex/CodexApiServiceFields";
+import { useCodexTestModels } from "../hooks/useCodexTestModels";
 
 
-type ServiceTab = "overview" | "keys" | "accounts" | "models" | "logs";
-type StatsLogTab = "accounts" | "logs" | "models" | "keys";
+type StatsLogTab = "usage" | "accounts" | "logs" | "models" | "keys";
 export type CopyField =
   | "baseUrl"
   | "lanBaseUrl"
@@ -105,10 +121,13 @@ type BuiltinTimeoutPresetId = "long_wait" | "short_wait";
 type TimeoutPresetId = BuiltinTimeoutPresetId | string;
 
 interface ApiKeyPolicyDraft {
+  switchNoticeMode: import("../types/codexLocalAccess").SwitchNoticeMode | "inherit";
+  budget: import('../utils/codexKeyBudget').CodexKeyBudgetDraft;
   tokenLimit: string;
   modelPrefix: string;
   allowedModels: string;
   excludedModels: string;
+  maxReasoningEffort: import("../types/codexLocalAccess").CodexApiKeyReasoningCeiling | "";
   inheritAccountPool: boolean;
   accountIds: string[];
 }
@@ -117,6 +136,7 @@ interface TestChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  imageDataUrl?: string;
   latencyMs?: number | null;
   failureTitle?: string;
   failureDetail?: string;
@@ -151,7 +171,6 @@ interface ModelPricingRepriceProgress {
 }
 
 const ADDRESS_KIND_STORAGE_KEY = "agtools.codex.local_access.address_kind.v1";
-const STATS_RANGE_STORAGE_KEY = "agtools.codex.api_service.stats_range.v1";
 const REQUEST_LOG_PAGE_SIZE_STORAGE_KEY =
   "agtools.codex.api_service.request_log_page_size.v1";
 const REQUEST_LOG_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
@@ -163,48 +182,12 @@ function normalizeAddressKind(
   return value === "lan" ? "lan" : "local";
 }
 
-function readStoredAddressKind(): CodexLocalAccessAddressKind {
-  try {
-    return normalizeAddressKind(localStorage.getItem(ADDRESS_KIND_STORAGE_KEY));
-  } catch {
-    return "local";
-  }
-}
-
-function persistAddressKind(value: CodexLocalAccessAddressKind): void {
-  try {
-    localStorage.setItem(ADDRESS_KIND_STORAGE_KEY, value);
-  } catch {
-    // ignore storage failures
-  }
-}
-
 function normalizeRequestLogPageSize(value: number): number {
   return REQUEST_LOG_PAGE_SIZE_OPTIONS.includes(
     value as (typeof REQUEST_LOG_PAGE_SIZE_OPTIONS)[number],
   )
     ? value
     : REQUEST_LOG_PAGE_SIZE_OPTIONS[0];
-}
-
-function readStoredRequestLogPageSize(): number {
-  try {
-    const raw = localStorage.getItem(REQUEST_LOG_PAGE_SIZE_STORAGE_KEY);
-    const parsed = raw
-      ? Number.parseInt(raw, 10)
-      : REQUEST_LOG_PAGE_SIZE_OPTIONS[0];
-    return normalizeRequestLogPageSize(parsed);
-  } catch {
-    return REQUEST_LOG_PAGE_SIZE_OPTIONS[0];
-  }
-}
-
-function persistRequestLogPageSize(value: number): void {
-  try {
-    localStorage.setItem(REQUEST_LOG_PAGE_SIZE_STORAGE_KEY, String(value));
-  } catch {
-    // ignore storage failures
-  }
 }
 
 function formatCompactNumber(value: number): string {
@@ -241,16 +224,13 @@ function formatUsdCost(value: number): string {
   return `$${value.toFixed(2)}`;
 }
 
-function formatPriceDraftValue(value: number | null | undefined): string {
-  if (!Number.isFinite(value ?? NaN)) return "";
-  return String(value);
-}
-
 function formatIntegerDraftValue(value: number | null | undefined): string {
   if (!Number.isFinite(value ?? NaN)) return "";
   return String(Math.trunc(value ?? 0));
 }
 
+function parsePriceDraftValue(value: string, allowEmpty: false): number;
+function parsePriceDraftValue(value: string, allowEmpty: true): number | null;
 function parsePriceDraftValue(
   value: string,
   allowEmpty: boolean,
@@ -293,12 +273,15 @@ function modelPricingDraftFromRow(item: ModelPricingRow): ModelPricingDraft {
     outputUsdPerMillion: formatPriceDraftValue(item.outputUsdPerMillion),
     standardLongInputUsdPerMillion: formatPriceDraftValue(
       item.standardLongInputUsdPerMillion,
+      !item.standardLongPriceOverride,
     ),
     standardLongCachedInputUsdPerMillion: formatPriceDraftValue(
       item.standardLongCachedInputUsdPerMillion,
+      !item.standardLongPriceOverride,
     ),
     standardLongOutputUsdPerMillion: formatPriceDraftValue(
       item.standardLongOutputUsdPerMillion,
+      !item.standardLongPriceOverride,
     ),
     priorityInputUsdPerMillion: formatPriceDraftValue(
       item.priorityInputUsdPerMillion,
@@ -309,6 +292,12 @@ function modelPricingDraftFromRow(item: ModelPricingRow): ModelPricingDraft {
     priorityOutputUsdPerMillion: formatPriceDraftValue(
       item.priorityOutputUsdPerMillion,
     ),
+    fastLongInput: formatPriceDraftValue(item.fastLongOverride?.input),
+    fastLongCachedInput: formatPriceDraftValue(item.fastLongOverride?.cachedInput),
+    fastLongOutput: formatPriceDraftValue(item.fastLongOverride?.output),
+    ultrafastLongInput: formatPriceDraftValue(item.ultrafastLongOverride?.input),
+    ultrafastLongCachedInput: formatPriceDraftValue(item.ultrafastLongOverride?.cachedInput),
+    ultrafastLongOutput: formatPriceDraftValue(item.ultrafastLongOverride?.output),
     hasPreset: item.hasPreset,
     custom: item.custom,
   };
@@ -340,24 +329,6 @@ function truncateRequestLogErrorDetail(value: string): string {
   const maxLength = 160;
   if (value.length <= maxLength) return value;
   return `${value.slice(0, maxLength - 1).trimEnd()}...`;
-}
-
-function maskAccountText(value?: string | null): string {
-  return value?.trim() || "-";
-}
-
-function parseModelRuleText(value: string): string[] {
-  const seen = new Set<string>();
-  return value
-    .split(/[\n,]/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-    .filter((item) => {
-      const key = item.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
 }
 
 function serializeModelRules(values: string[] | null | undefined): string {
@@ -414,9 +385,12 @@ function apiKeyPolicyDraftFromValue(
 ): ApiKeyPolicyDraft {
   return {
     tokenLimit: apiKey.tokenLimit ? String(apiKey.tokenLimit) : "",
+    budget: budgetDraft(apiKey.budget),
     modelPrefix: apiKey.modelPrefix ?? "",
     allowedModels: serializeModelRules(apiKey.allowedModels),
     excludedModels: serializeModelRules(apiKey.excludedModels),
+    switchNoticeMode: apiKey.switchNoticeMode ?? "inherit",
+    maxReasoningEffort: apiKey.maxReasoningEffort ?? "",
     inheritAccountPool: apiKeyInheritsAccountPool(apiKey),
     accountIds: apiKey.accountIds ?? [],
   };
@@ -436,9 +410,12 @@ function apiKeyPolicyDraftIsDirty(
   const persisted = apiKeyPolicyDraftFromValue(apiKey);
   return (
     draft.tokenLimit !== persisted.tokenLimit ||
+    JSON.stringify(draft.budget) !== JSON.stringify(persisted.budget) ||
     draft.modelPrefix !== persisted.modelPrefix ||
     draft.allowedModels !== persisted.allowedModels ||
     draft.excludedModels !== persisted.excludedModels ||
+    draft.switchNoticeMode !== persisted.switchNoticeMode ||
+    draft.maxReasoningEffort !== persisted.maxReasoningEffort ||
     draft.inheritAccountPool !== persisted.inheritAccountPool ||
     !sameStringList(draft.accountIds, persisted.accountIds)
   );
@@ -448,29 +425,6 @@ function toggleStringSelection(values: string[], value: string): string[] {
   return values.includes(value)
     ? values.filter((item) => item !== value)
     : [...values, value];
-}
-
-function parseModelAliasText(value: string): CodexLocalAccessModelAlias[] {
-  const seen = new Set<string>();
-  return value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const fork = /\s(\+|fork)$/i.test(line);
-      const cleaned = line.replace(/\s(\+|fork)$/i, "").trim();
-      const parts = cleaned.includes("=>")
-        ? cleaned.split("=>")
-        : cleaned.split(/\s+as\s+/i);
-      const sourceModel = parts[0]?.trim() ?? "";
-      const alias = parts[1]?.trim() ?? "";
-      if (!sourceModel || !alias) return null;
-      const key = alias.toLowerCase();
-      if (seen.has(key)) return null;
-      seen.add(key);
-      return { sourceModel, alias, fork };
-    })
-    .filter((item): item is CodexLocalAccessModelAlias => Boolean(item));
 }
 
 const DEEPSEEK_OFFICIAL_API_MODEL_MAPPINGS: CodexApiModelMapping[] = [
@@ -503,16 +457,6 @@ function mappingDraftsFromAccount(account: CodexAccount): AccountModelMappingDra
     : [{ clientModel: "", upstreamModel: "", contextWindow: "" }];
 }
 
-function serializeModelAliases(
-  values: CodexLocalAccessModelAlias[] | null | undefined,
-): string {
-  return (values ?? [])
-    .map(
-      (item) => `${item.sourceModel} => ${item.alias}${item.fork ? " +" : ""}`,
-    )
-    .join("\n");
-}
-
 function formatSeconds(value: number | null | undefined): string {
   if (!Number.isFinite(value ?? NaN) || !value) return "0";
   return String(Math.round((value ?? 0) / 1000));
@@ -528,60 +472,44 @@ function parseIntegerDraft(
   return parsed;
 }
 
-function defaultCodexLocalAccessTimeouts(): CodexLocalAccessTimeouts {
+function builtinTimeoutPresetValue(id: BuiltinTimeoutPresetId = "long_wait"): CodexLocalAccessTimeouts {
+  const shortWait = id === "short_wait";
   return {
-    sidecarStreamOpenTimeoutMs: 60000,
-    sidecarStreamIdleTimeoutMs: 120000,
-    sidecarImageStreamOpenTimeoutMs: 60000,
-    sidecarImageStreamIdleTimeoutMs: 180000,
-    sidecarStreamOpenMaxAttempts: 1,
+    legacyRequestReadTimeoutMs: 60000,
+    legacyUpstreamConnectTimeoutMs: 60000,
+    sidecarStreamOpenTimeoutMs: shortWait ? 10000 : 120000,
+    sidecarStreamIdleTimeoutMs: shortWait ? 60000 : 300000,
+    sidecarImageStreamOpenTimeoutMs: shortWait ? 10000 : 600000,
+    sidecarImageStreamIdleTimeoutMs: shortWait ? 60000 : 180000,
+    sidecarStreamOpenMaxAttempts: shortWait ? 2 : 1,
     sidecarStreamKeepaliveSeconds: 15,
     websocketConnectTimeoutMs: 30000,
     websocketInitialMessageTimeoutMs: 30000,
+    websocketFragmentTimeoutMs: 60000,
     websocketIdleTimeoutMs: 300000,
     websocketHeartbeatIntervalMs: 30000,
-    upstreamSendRetryAttempts: 3,
-    upstreamSendRetryBaseDelayMs: 200,
-    upstreamSendRetryMaxDelayMs: 1200,
-    singleAccountStatusRetryAttempts: 2,
-    singleAccountStatusRetryBaseDelayMs: 300,
-    singleAccountStatusRetryMaxDelayMs: 1500,
-    sidecarStreamingBootstrapRetries: 1,
+    upstreamSendRetryAttempts: shortWait ? 3 : 4,
+    upstreamSendRetryBaseDelayMs: shortWait ? 200 : 500,
+    upstreamSendRetryMaxDelayMs: shortWait ? 1200 : 5000,
+    singleAccountStatusRetryAttempts: shortWait ? 2 : 3,
+    singleAccountStatusRetryBaseDelayMs: shortWait ? 300 : 1000,
+    singleAccountStatusRetryMaxDelayMs: shortWait ? 1500 : 5000,
+    sidecarStreamingBootstrapRetries: shortWait ? 1 : 2,
   };
-}
-
-function shortWaitCodexLocalAccessTimeouts(): CodexLocalAccessTimeouts {
-  return {
-    ...defaultCodexLocalAccessTimeouts(),
-    sidecarStreamOpenTimeoutMs: 10000,
-    sidecarStreamIdleTimeoutMs: 60000,
-    sidecarImageStreamOpenTimeoutMs: 10000,
-    sidecarImageStreamIdleTimeoutMs: 60000,
-    sidecarStreamOpenMaxAttempts: 2,
-    websocketConnectTimeoutMs: 30000,
-    websocketInitialMessageTimeoutMs: 30000,
-  };
-}
-
-function builtinTimeoutPresetValue(
-  id: BuiltinTimeoutPresetId,
-): CodexLocalAccessTimeouts {
-  return id === "short_wait"
-    ? shortWaitCodexLocalAccessTimeouts()
-    : defaultCodexLocalAccessTimeouts();
 }
 
 function normalizeTimeouts(
   value?: CodexLocalAccessTimeouts | null,
 ): CodexLocalAccessTimeouts {
-  return { ...defaultCodexLocalAccessTimeouts(), ...(value ?? {}) };
+  return { ...builtinTimeoutPresetValue(), ...(value ?? {}) };
 }
 
 function timeoutDraftsFromValue(
   value?: CodexLocalAccessTimeouts | null,
-): Record<keyof CodexLocalAccessTimeouts, string> {
+): Record<Exclude<keyof CodexLocalAccessTimeouts, "legacyUpstreamConnectTimeoutMs">, string> {
   const timeouts = normalizeTimeouts(value);
   return {
+    legacyRequestReadTimeoutMs: String(timeouts.legacyRequestReadTimeoutMs / 1000),
     sidecarStreamOpenTimeoutMs: formatSeconds(
       timeouts.sidecarStreamOpenTimeoutMs,
     ),
@@ -604,6 +532,7 @@ function timeoutDraftsFromValue(
     websocketInitialMessageTimeoutMs: formatSeconds(
       timeouts.websocketInitialMessageTimeoutMs,
     ),
+    websocketFragmentTimeoutMs: String(timeouts.websocketFragmentTimeoutMs / 1000),
     websocketIdleTimeoutMs: formatSeconds(timeouts.websocketIdleTimeoutMs),
     websocketHeartbeatIntervalMs: formatSeconds(
       timeouts.websocketHeartbeatIntervalMs,
@@ -684,60 +613,72 @@ export function useCodexApiServicePageController() {
   const { t } = useTranslation();
   const { platformGroups } = usePlatformLayoutStore();
   const {
-    accounts,
+    accounts: codexAccounts,
     accountsLoaded,
     currentAccount,
     fetchAccounts,
     fetchCurrentAccount,
   } = useCodexAccountStore();
   const [state, setState] = useState<CodexLocalAccessState | null>(null);
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const stateRequestSeqRef = useRef(0);
+  const stateReadsInFlightRef = useRef(0);
+  const collection = state?.collection ?? null;
+  const { memberAccounts: accounts, healthAccounts, unconfirmedAccountIds, quotaPoolSummary } =
+    useCodexApiServiceAccounts(codexAccounts, collection);
   const [groups, setGroups] = useState<CodexAccountGroup[]>([]);
   const [activeTab, setActiveTab] = useState<ServiceTab>("overview");
-  const [statsLogTab, setStatsLogTab] = useState<StatsLogTab>("logs");
-  const [statsSelection, setStatsSelection] = useState(() =>
-    readCodexStatsRangeSelection(STATS_RANGE_STORAGE_KEY),
-  );
+  const [logSelection, setStatsLogTab] = useState<StatsLogTab | null>(null);
+  const statsLogTab: StatsLogTab = logSelection && logSelection !== 'usage' ? logSelection : 'usage';
+  const savedStatsRange = useDurableUiSetting(CODEX_API_STATS_RANGE_STORAGE_KEY);
+  const statsSelection = useCodexStatsRangeSelection(savedStatsRange);
   const { key: statsRange, range: statsTimeRange } = statsSelection;
-  const [filteredStatsWindow, setFilteredStatsWindow] =
-    useState<CodexLocalAccessStatsWindow | null>(null);
+  const [filteredStatsResult, setFilteredStatsWindow] = useState<{
+    startAt: number;
+    endAt: number;
+    window: CodexLocalAccessStatsWindow;
+  } | null>(null);
+  const filteredStatsWindow = filteredStatsResult?.startAt === statsTimeRange.startAt
+    && filteredStatsResult.endAt === statsTimeRange.endAt ? filteredStatsResult.window : null;
   const [statsRangeError, setStatsRangeError] = useState("");
-  const [addressKind, setAddressKind] = useState<CodexLocalAccessAddressKind>(
-    () => readStoredAddressKind(),
-  );
+  const addressKind = normalizeAddressKind(useDurableUiSetting(ADDRESS_KIND_STORAGE_KEY));
+  const setAddressKind = (value: CodexLocalAccessAddressKind) => previewDurableUiSetting(ADDRESS_KIND_STORAGE_KEY, value);
   const [busy, setBusy] = useState(false);
   const [routingSaving, setRoutingSaving] = useState(false);
   const [activating, setActivating] = useState(false);
   const [testDialogOpen, setTestDialogOpen] = useState(false);
   const [testDialogRunning, setTestDialogRunning] = useState(false);
-  const [testChatMessages, setTestChatMessages] = useState<TestChatMessage[]>(
-    [],
-  );
+  const testChatSessionRef = useRef<string | null>(null);
+  const [testChatMessages, setTestChatMessages] = useState<TestChatMessage[]>([]);
   const [testChatInput, setTestChatInput] = useState("");
   const [testDialogError, setTestDialogError] = useState("");
-  const [portKilling, setPortKilling] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   useEffect(() => {
     if (state) setError((current) => clearRecoveredCodexGatewayError(current, state));
   }, [state]);
   const [copiedField, setCopiedField] = useState<CopyField | null>(null);
-  const [keyVisible, setKeyVisible] = useState(false);
-  const [portInput, setPortInput] = useState("");
-  const [proxyInput, setProxyInput] = useState("");
+  const maskAccountText = useApiServiceAccountMask();
+  const [portInput, setPortInput] = useRefreshSafeDraft(collection?.port ? String(collection.port) : "");
+  const [proxyInput, setProxyInput] = useRefreshSafeDraft(collection?.upstreamProxyUrl ?? "");
   const [selectedModelId, setSelectedModelId] = useState("");
   const [memberModalOpen, setMemberModalOpen] = useState(false);
   const [healthModalOpen, setHealthModalOpen] = useState(false);
   const [apiServiceIsCurrent, setApiServiceIsCurrent] = useState(false);
-  const [apiKeyDrafts, setApiKeyDrafts] = useState<Record<string, string>>({});
+  const [apiKeyDrafts, setApiKeyDrafts] = useRefreshSafeRecordDraft(
+    Object.fromEntries((collection?.apiKeys ?? []).map((key) => [key.id, key.label])),
+  );
   const [apiKeyPolicyDrafts, setApiKeyPolicyDrafts] = useState<
     Record<string, ApiKeyPolicyDraft>
   >({});
   const [expandedApiKeyPolicyIds, setExpandedApiKeyPolicyIds] = useState<
     Set<string>
   >(() => new Set());
-  const [modelAliasesText, setModelAliasesText] = useState("");
-  const [excludedModelsText, setExcludedModelsText] = useState("");
+  const [modelAliasesText, setModelAliasesText] = useRefreshSafeDraft(serializeModelAliases(collection?.modelAliases));
+  const [excludedModelsText, setExcludedModelsText] = useRefreshSafeDraft(serializeModelRules(collection?.excludedModels));
   const [accountModelRulesOpen, setAccountModelRulesOpen] = useState(false);
+  const [accountModelRuleError, setAccountModelRuleError] = useState("");
   const [accountModelRuleDrafts, setAccountModelRuleDrafts] = useState<
     Record<string, string>
   >({});
@@ -754,35 +695,51 @@ export function useCodexApiServicePageController() {
   const [pricingModalOpen, setPricingModalOpen] = useState(false);
   const [pricingDrafts, setPricingDrafts] = useState<ModelPricingDraft[]>([]);
   const [pricingError, setPricingError] = useState("");
+  const [pricingIssue, setPricingIssue] = useState<{ modelId: string; field: ModelPricingDraftField } | null>(null);
   const [pricingRepriceProgress, setPricingRepriceProgress] =
     useState<ModelPricingRepriceProgress | null>(null);
   const [timeoutsModalOpen, setTimeoutsModalOpen] = useState(false);
   const [timeoutDrafts, setTimeoutDrafts] = useState<
-    Record<keyof CodexLocalAccessTimeouts, string>
+    ReturnType<typeof timeoutDraftsFromValue>
   >(() => timeoutDraftsFromValue());
   const [timeoutsError, setTimeoutsError] = useState("");
+  const [receiveTimeoutError, setReceiveTimeoutError] = useState<{
+    field: "legacyRequestReadTimeoutMs" | "websocketFragmentTimeoutMs";
+    message: string;
+  } | null>(null);
   const [selectedTimeoutPresetId, setSelectedTimeoutPresetId] =
     useState<TimeoutPresetId>("long_wait");
   const [timeoutPresetNameDraft, setTimeoutPresetNameDraft] = useState("");
-  const [sessionAffinityDraft, setSessionAffinityDraft] = useState(true);
+  const [sessionIdentityMappingEnabledDraft, setSessionIdentityMappingEnabledDraft] =
+    useRefreshSafeDraft(collection?.sessionIdentityMappingEnabled ?? true);
+  const [sessionAffinityDraft, setSessionAffinityDraft] =
+    useRefreshSafeDraft(collection?.sessionAffinity ?? true);
   const [sessionAffinityTtlDraft, setSessionAffinityTtlDraft] =
-    useState("3600");
+    useRefreshSafeDraft(formatSeconds(collection?.sessionAffinityTtlMs ?? 60 * 60 * 1000));
+  const [chatClientToolSearchDraft, setChatClientToolSearchDraft] =
+    useRefreshSafeDraft(collection?.chatClientToolSearch ?? false);
   const [responsesWebsocketsEnabledDraft, setResponsesWebsocketsEnabledDraft] =
-    useState(false);
-  const [maxRetryCredentialsDraft, setMaxRetryCredentialsDraft] = useState("0");
-  const [maxRetryIntervalDraft, setMaxRetryIntervalDraft] = useState("3");
-  const [disableCoolingDraft, setDisableCoolingDraft] = useState(false);
-  const [immediateSseResponseDraft, setImmediateSseResponseDraft] = useState(false);
+    useRefreshSafeDraft(collection?.responsesWebsocketsEnabled ?? false);
+  const [switchNoticeModeDraft, setSwitchNoticeModeDraft] =
+    useRefreshSafeDraft(collection?.switchNoticeMode ?? "simple");
+  const [maxRetryCredentialsDraft, setMaxRetryCredentialsDraft] =
+    useRefreshSafeDraft(String(collection?.maxRetryCredentials ?? 0));
+  const [maxRetryIntervalDraft, setMaxRetryIntervalDraft] =
+    useRefreshSafeDraft(formatSeconds(collection?.maxRetryIntervalMs ?? 3000));
+  const [disableCoolingDraft, setDisableCoolingDraft] =
+    useRefreshSafeDraft(collection?.disableCooling ?? false);
+  const [immediateSseResponseDraft, setImmediateSseResponseDraft] =
+    useRefreshSafeDraft(collection?.immediateSseResponse ?? false);
   const [maxConcurrentImageRequestsDraft, setMaxConcurrentImageRequestsDraft] =
-    useState("1");
+    useRefreshSafeDraft(String(collection?.maxConcurrentImageRequests ?? 1));
   const [maxAccountConcurrencyDraft, setMaxAccountConcurrencyDraft] =
-    useState("2");
+    useRefreshSafeDraft(String(collection?.maxAccountConcurrency ?? 2));
   const [accountConcurrencyWaitDraft, setAccountConcurrencyWaitDraft] =
-    useState("120");
+    useRefreshSafeDraft(formatSeconds(collection?.accountConcurrencyWaitMs ?? 120 * 1000));
   const [requestLogPage, setRequestLogPage] = useState(1);
-  const [requestLogPageSize, setRequestLogPageSize] = useState(() =>
-    readStoredRequestLogPageSize(),
-  );
+  const requestLogPageSize = normalizeRequestLogPageSize(Number(useDurableUiSetting(REQUEST_LOG_PAGE_SIZE_STORAGE_KEY)));
+  const setRequestLogPageSize = (value: number) =>
+    previewDurableUiSetting(REQUEST_LOG_PAGE_SIZE_STORAGE_KEY, String(normalizeRequestLogPageSize(value)));
   const [requestLogResult, setRequestLogResult] =
     useState<CodexLocalAccessUsageEventPage | null>(null);
   const [requestLogLoading, setRequestLogLoading] = useState(false);
@@ -794,17 +751,25 @@ export function useCodexApiServicePageController() {
   const [requestLogStatusFilter, setRequestLogStatusFilter] =
     useState<RequestLogStatusFilter>("all");
   const [requestLogModelQuery, setRequestLogModelQuery] = useState("");
+  const [requestLogSessionQuery, setRequestLogSessionQuery] = useState("");
   const [requestLogAccountQuery, setRequestLogAccountQuery] = useState("");
   const [requestLogApiKeyQuery, setRequestLogApiKeyQuery] = useState("");
   const [requestLogInstanceQuery, setRequestLogInstanceQuery] = useState("all");
+  const [requestLogSourceKind, setRequestLogSourceKind] = useState("all");
+  const [requestLogPeerIp, setRequestLogPeerIp] = useState("");
   const [requestLogErrorQuery, setRequestLogErrorQuery] = useState("");
+  const [requestLogAccountScope, setRequestLogAccountScope] = useState<{ ids: string[]; name: string } | null>(null);
+  const requestLogTokenThreshold = Number(useDurableUiSetting("codex.apiService.highTokenThreshold") ?? 10_000);
+  const setRequestLogTokenThreshold = (value: number) =>
+    previewDurableUiSetting("codex.apiService.highTokenThreshold", String(value));
+  const [requestLogHighTokensOnly, setRequestLogHighTokensOnly] = useState(false);
+  const requestLogMinTotalTokens = requestLogHighTokensOnly ? requestLogTokenThreshold : null;
+
   const [codexInstances, setCodexInstances] = useState<InstanceProfile[]>([]);
   const mountedRef = useRef(true);
-  const stateRequestSeqRef = useRef(0);
   const statsRequestSeqRef = useRef(0);
   const testChatScrollRef = useRef<HTMLDivElement | null>(null);
 
-  const collection = state?.collection ?? null;
   const { inspectionNoticeKey, dismissInspectionNotice } = useCodexApiKeyInspection({
     apiKeys: state ? (collection?.apiKeys ?? []) : null,
     activeTab,
@@ -813,6 +778,7 @@ export function useCodexApiServicePageController() {
     setExpandedApiKeyPolicyIds,
   });
   const stats = state?.stats ?? null;
+  const sampledStatsRevision = useSampledRevision(stats?.updatedAt);
   const memberView = useCodexAccountOverviewMemberView({
     accounts,
     groups,
@@ -823,13 +789,13 @@ export function useCodexApiServicePageController() {
       {
         id: "long_wait" as const,
         name: t("codex.apiService.timeouts.longWaitPreset", "长等待方案"),
-        timeouts: defaultCodexLocalAccessTimeouts(),
+        timeouts: builtinTimeoutPresetValue(),
         builtin: true,
       },
       {
         id: "short_wait" as const,
         name: t("codex.apiService.timeouts.shortWaitPreset", "短等待方案"),
-        timeouts: shortWaitCodexLocalAccessTimeouts(),
+        timeouts: builtinTimeoutPresetValue("short_wait"),
         builtin: true,
       },
     ],
@@ -864,7 +830,7 @@ export function useCodexApiServicePageController() {
   );
   const totals = selectedStatsWindow?.totals;
   const memberIds = collection?.accountIds ?? [];
-  const localAccessAccounts = useMemo(() => accounts, [accounts]);
+  const localAccessAccounts = useMemo(() => codexServiceOriginalAccounts(accounts, collection?.accountIds), [accounts, collection?.accountIds]);
   const memberAccounts = useMemo(
     () =>
       memberIds
@@ -879,7 +845,10 @@ export function useCodexApiServicePageController() {
     [memberAccounts],
   );
   const mappingMemberAccounts = useMemo(
-    () => memberAccounts.filter((account) => isCodexApiKeyAccount(account)),
+    () => memberAccounts.filter((account) => isCodexApiKeyAccount(account)
+      || (!isCodexAgentIdentityAccount(account)
+        && !isCodexPendingOAuthAccount(account)
+        && !isCodexWebSessionAccount(account))),
     [memberAccounts],
   );
   const accountDisplayNames = useMemo(() => {
@@ -893,6 +862,15 @@ export function useCodexApiServicePageController() {
     });
     return next;
   }, [localAccessAccounts, t]);
+  const requestLogAccountNameMatches = useMemo(() => {
+    const query = requestLogAccountQuery.trim().toLowerCase();
+    if (!query) return undefined;
+    const matches = localAccessAccounts
+      .filter((account) => [account.api_provider_name, accountDisplayNames.get(account.id)]
+        .some((name) => name?.toLowerCase().includes(query)))
+      .map((account) => account.id);
+    return matches.length > 0 ? matches : undefined;
+  }, [requestLogAccountQuery, localAccessAccounts, accountDisplayNames]);
   const accountModelRuleCount = collection?.accountModelRules.length ?? 0;
   const accountModelRuleAllSelected =
     memberAccounts.length > 0 &&
@@ -905,10 +883,6 @@ export function useCodexApiServicePageController() {
     state?.accountHealth.forEach((item) => next.set(item.accountId, item));
     return next;
   }, [state?.accountHealth]);
-  const quotaPoolSummary = useMemo(
-    () => summarizeCodexQuotaPool(memberAccounts),
-    [memberAccounts],
-  );
   const baseUrl = state?.baseUrl || FALLBACK_BASE_URL;
   const displayBaseUrl =
     addressKind === "lan" && state?.lanBaseUrl ? state.lanBaseUrl : baseUrl;
@@ -916,6 +890,7 @@ export function useCodexApiServicePageController() {
   const clientBaseUrlHost = collection?.clientBaseUrlHost ?? "localhost";
   const routingStrategy = collection?.routingStrategy ?? "auto";
   const modelIds = state?.modelIds ?? [];
+  const testCatalog = useCodexTestModels(testDialogOpen, collection, selectedModelId);
   const exampleModelId = modelIds[0] ?? "gpt-5.6-sol";
   const exampleApiKey = collection?.apiKey || "<api-key>";
   const compatibilityBaseUrls = useMemo(
@@ -1050,6 +1025,8 @@ export function useCodexApiServicePageController() {
         priorityOutputUsdPerMillion: source?.priorityOutputUsdPerMillion ?? null,
         priorityCachedInputUsdPerMillion:
           source?.priorityCachedInputUsdPerMillion ?? null,
+        fastLongOverride: source?.fastLongOverride,
+        ultrafastLongOverride: source?.ultrafastLongOverride,
         hasPreset: Boolean(preset),
         custom: Boolean(custom),
       };
@@ -1107,8 +1084,8 @@ export function useCodexApiServicePageController() {
         "正在更新历史估算价值 {{processed}} / {{total}}，已更新 {{updated}} 条",
     });
   }, [pricingRepriceProgress, t]);
-  const pricingRepriceActive =
-    pricingRepriceProgress?.phase === "started" ||
+  const [manualRepriceRunning, setManualRepriceRunning] = useState(false);
+  const pricingRepriceActive = manualRepriceRunning || pricingRepriceProgress?.phase === "started" ||
     pricingRepriceProgress?.phase === "running" ||
     pricingRepriceProgress?.phase === "superseded";
   const avgLatency =
@@ -1141,21 +1118,11 @@ export function useCodexApiServicePageController() {
       defaultValue:
         "成功 {{success}} / 失败 {{failed}} / 取消 {{canceled}} / 上游失败 {{upstreamFailed}} / 流未完成 {{incomplete}}",
     });
-  const formatAccountTokenUsage = (
-    usage?: CodexLocalAccessUsageStats | null,
-  ) => {
-    const totalTokens = usage?.totalTokens ?? 0;
-    if (totalTokens === 0) {
-      return t("codex.localAccess.stats.accountTokens", {
-        count: 0,
-        defaultValue: "0 Tokens",
-      });
-    }
-    return t("codex.localAccess.stats.accountTokensCompact", {
-      value: formatCompactNumber(totalTokens),
-      defaultValue: "{{value}}",
+  const formatInputTextCoverage = (usage: CodexLocalAccessUsageStats) =>
+    t("codex.apiService.usage.inputTextCoverage", {
+      measured: (usage.inputText?.measuredRequests ?? 0).toLocaleString(),
+      total: usage.requestCount.toLocaleString(),
     });
-  };
   const imageUnavailableCount =
     state?.accountHealth.filter(
       (item) => item.imageGenerationStatus === "unavailable",
@@ -1193,27 +1160,27 @@ export function useCodexApiServicePageController() {
 
   const reloadState = useCallback(async () => {
     const requestSeq = ++stateRequestSeqRef.current;
+    stateReadsInFlightRef.current += 1;
     try {
       const nextState = await codexLocalAccessService.getCodexLocalAccessState();
       if (!mountedRef.current || requestSeq !== stateRequestSeqRef.current) {
         return null;
       }
       setState(nextState);
-      setPortInput(
-        nextState.collection?.port ? String(nextState.collection.port) : "",
-      );
-      setProxyInput(nextState.collection?.upstreamProxyUrl ?? "");
       return nextState;
     } catch (error) {
       if (!mountedRef.current || requestSeq !== stateRequestSeqRef.current) {
         return null;
       }
       throw error;
+    } finally {
+      stateReadsInFlightRef.current -= 1;
     }
   }, []);
 
   const handleRefreshStatsDetails = useCallback(async () => {
     if (statsDetailsRefreshing) return;
+    const requestSeq = ++statsRequestSeqRef.current;
     setStatsDetailsRefreshing(true);
     setStatsRangeError("");
     setRequestLogError("");
@@ -1225,12 +1192,12 @@ export function useCodexApiServicePageController() {
         ),
         reloadState(),
       ]);
-      if (mountedRef.current) {
-        setFilteredStatsWindow(nextStats);
+      if (mountedRef.current && requestSeq === statsRequestSeqRef.current) {
+        setFilteredStatsWindow({ ...statsTimeRange, window: nextStats });
         setRequestLogRefreshNonce((value) => value + 1);
       }
     } catch (refreshError) {
-      if (mountedRef.current) {
+      if (mountedRef.current && requestSeq === statsRequestSeqRef.current) {
         setStatsRangeError(String(refreshError).replace(/^Error:\s*/, ""));
       }
     } finally {
@@ -1265,24 +1232,16 @@ export function useCodexApiServicePageController() {
     void getCodexAccountGroups()
       .then(setGroups)
       .catch(() => setGroups([]));
-    const onUpdated = () => {
-      void reloadState();
+    const unsubscribeState = subscribeCodexLocalAccessStateUpdates(reloadState);
+    const onChatgptPlanUpdated = () => {
+      // The paired service-state event queues the snapshot read.
+      void fetchAccounts();
     };
-    window.addEventListener("codex-local-access-state-updated", onUpdated);
-    let disposed = false;
-    let unlistenTauri: (() => void) | null = null;
-    void listen("codex-local-access-state-updated", onUpdated).then((dispose) => {
-      if (disposed) {
-        dispose();
-        return;
-      }
-      unlistenTauri = dispose;
-    });
+    window.addEventListener("chatgpt-plan-accounts-changed", onChatgptPlanUpdated);
     return () => {
-      disposed = true;
       mountedRef.current = false;
-      window.removeEventListener("codex-local-access-state-updated", onUpdated);
-      unlistenTauri?.();
+      unsubscribeState();
+      window.removeEventListener("chatgpt-plan-accounts-changed", onChatgptPlanUpdated);
     };
   }, [fetchAccounts, fetchCurrentAccount, reloadState]);
 
@@ -1347,36 +1306,33 @@ export function useCodexApiServicePageController() {
   useEffect(() => {
     const requestSeq = ++statsRequestSeqRef.current;
     setStatsRangeError("");
+    const timer = window.setTimeout(() => {
     void codexLocalAccessService
       .queryCodexLocalAccessStats(statsTimeRange.startAt, statsTimeRange.endAt)
       .then((window) => {
         if (!mountedRef.current || requestSeq !== statsRequestSeqRef.current) return;
-        setFilteredStatsWindow(window);
+        setFilteredStatsWindow({ ...statsTimeRange, window });
       })
       .catch((err) => {
         if (!mountedRef.current || requestSeq !== statsRequestSeqRef.current) return;
         setStatsRangeError(String(err).replace(/^Error:\s*/, ""));
       });
-  }, [statsTimeRange.endAt, statsTimeRange.startAt, stats?.updatedAt]);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [statsTimeRange.endAt, statsTimeRange.startAt, sampledStatsRevision]);
 
   const handleStatsPresetChange = (
     key: Exclude<CodexStatsRangeKey, "custom">,
     range: CodexStatsTimeRange,
   ) => {
-    const selection = { key, range };
-    setStatsSelection(selection);
-    persistCodexStatsRangeSelection(STATS_RANGE_STORAGE_KEY, selection);
+    const saved = serializeCodexStatsRangeSelection({ key, range });
+    if (saved !== null) previewDurableUiSetting(CODEX_API_STATS_RANGE_STORAGE_KEY, saved);
   };
 
   const handleCustomStatsRangeApply = (range: CodexStatsTimeRange) => {
-    const selection = { key: "custom" as const, range };
-    setStatsSelection(selection);
-    persistCodexStatsRangeSelection(STATS_RANGE_STORAGE_KEY, selection);
+    const saved = serializeCodexStatsRangeSelection({ key: "custom", range });
+    if (saved !== null) previewDurableUiSetting(CODEX_API_STATS_RANGE_STORAGE_KEY, saved);
   };
-
-  useEffect(() => {
-    persistAddressKind(addressKind);
-  }, [addressKind]);
 
   useEffect(() => {
     if (
@@ -1387,10 +1343,13 @@ export function useCodexApiServicePageController() {
     ) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      void reloadState();
+    return subscribeVisibleInterval(() => {
+      // A newer poll would discard the response from the read it overlaps.
+      if (stateReadsInFlightRef.current > 0) return;
+      void reloadState().catch((error) => {
+        console.error("Failed to poll Codex API service status:", error);
+      });
     }, 750);
-    return () => window.clearInterval(timer);
   }, [
     collection?.enabled,
     reloadState,
@@ -1399,10 +1358,6 @@ export function useCodexApiServicePageController() {
     state?.running,
     state?.lastError,
   ]);
-
-  useEffect(() => {
-    persistRequestLogPageSize(requestLogPageSize);
-  }, [requestLogPageSize]);
 
   useEffect(() => {
     setRequestLogPage(1);
@@ -1414,10 +1369,15 @@ export function useCodexApiServicePageController() {
     requestLogKindFilter,
     requestLogStatusFilter,
     requestLogModelQuery,
+    requestLogSessionQuery,
     requestLogAccountQuery,
     requestLogApiKeyQuery,
     requestLogInstanceQuery,
+    requestLogSourceKind,
+    requestLogPeerIp,
     requestLogErrorQuery,
+    requestLogAccountScope,
+    requestLogMinTotalTokens,
   ]);
 
   useEffect(() => {
@@ -1431,6 +1391,7 @@ export function useCodexApiServicePageController() {
         : requestLogStatusFilter === "failed"
           ? false
           : null;
+    const timer = window.setTimeout(() => {
     void codexLocalAccessService
       .queryCodexLocalAccessRequestLogs({
         page: requestLogPage,
@@ -1442,14 +1403,20 @@ export function useCodexApiServicePageController() {
         startAt: statsTimeRange.startAt,
         endAt: statsTimeRange.endAt,
         modelQuery: requestLogModelQuery,
+        sessionQuery: requestLogSessionQuery,
         accountQuery: requestLogAccountQuery,
+        accountIds: requestLogAccountScope?.ids,
+        accountNameMatches: requestLogAccountNameMatches,
         apiKeyQuery: requestLogApiKeyQuery,
         instanceQuery:
           requestLogInstanceQuery === "all" ? null : requestLogInstanceQuery,
+        sourceKind: requestLogSourceKind === "all" ? null : requestLogSourceKind,
+        peerIp: requestLogPeerIp,
         requestKind:
           requestLogKindFilter === "all" ? null : requestLogKindFilter,
         success,
         errorCategory: requestLogErrorQuery,
+        minTotalTokens: requestLogMinTotalTokens,
       })
       .then((result) => {
         if (disposed) return;
@@ -1468,8 +1435,10 @@ export function useCodexApiServicePageController() {
           setRequestLogLoading(false);
         }
       });
+    }, 200);
     return () => {
       disposed = true;
+      window.clearTimeout(timer);
     };
   }, [
     activeTab,
@@ -1482,20 +1451,21 @@ export function useCodexApiServicePageController() {
     requestLogKindFilter,
     requestLogStatusFilter,
     requestLogModelQuery,
+    requestLogSessionQuery,
     requestLogAccountQuery,
     requestLogApiKeyQuery,
     requestLogInstanceQuery,
+    requestLogSourceKind,
+    requestLogPeerIp,
     requestLogErrorQuery,
+    requestLogAccountScope,
+    requestLogMinTotalTokens,
     requestLogRefreshNonce,
-    stats?.updatedAt,
+    requestLogAccountNameMatches,
+    sampledStatsRevision,
   ]);
 
   useEffect(() => {
-    setApiKeyDrafts(
-      Object.fromEntries(
-        (collection?.apiKeys ?? []).map((apiKey) => [apiKey.id, apiKey.label]),
-      ),
-    );
     setApiKeyPolicyDrafts((currentDrafts) =>
       Object.fromEntries(
         (collection?.apiKeys ?? []).map((apiKey) => {
@@ -1512,69 +1482,8 @@ export function useCodexApiServicePageController() {
   }, [collection?.apiKeys]);
 
   useEffect(() => {
-    setModelAliasesText(serializeModelAliases(collection?.modelAliases));
-    setExcludedModelsText(serializeModelRules(collection?.excludedModels));
-    setAccountModelRuleDrafts(
-      Object.fromEntries(
-        (collection?.accountModelRules ?? []).map((rule) => [
-          rule.accountId,
-          serializeModelRules(rule.excludedModels),
-        ]),
-      ),
-    );
-    setAccountModelRuleSelected(new Set());
-    setAccountModelRuleBulkText("");
-    setSessionAffinityDraft(collection?.sessionAffinity ?? true);
-    setSessionAffinityTtlDraft(
-      formatSeconds(collection?.sessionAffinityTtlMs ?? 60 * 60 * 1000),
-    );
-    setResponsesWebsocketsEnabledDraft(
-      collection?.responsesWebsocketsEnabled ?? false,
-    );
-    setMaxRetryCredentialsDraft(String(collection?.maxRetryCredentials ?? 0));
-    setMaxRetryIntervalDraft(
-      formatSeconds(collection?.maxRetryIntervalMs ?? 3000),
-    );
-    setDisableCoolingDraft(collection?.disableCooling ?? false);
-    setImmediateSseResponseDraft(collection?.immediateSseResponse ?? false);
-    setMaxConcurrentImageRequestsDraft(
-      String(collection?.maxConcurrentImageRequests ?? 1),
-    );
-    setMaxAccountConcurrencyDraft(
-      String(collection?.maxAccountConcurrency ?? 2),
-    );
-    setAccountConcurrencyWaitDraft(
-      formatSeconds(collection?.accountConcurrencyWaitMs ?? 120 * 1000),
-    );
-    setTimeoutDrafts(timeoutDraftsFromValue(collection?.timeouts));
-    setSelectedTimeoutPresetId(
-      collection?.activeTimeoutPresetId || "long_wait",
-    );
-  }, [
-    collection?.modelAliases,
-    collection?.excludedModels,
-    collection?.accountModelRules,
-    collection?.sessionAffinity,
-    collection?.sessionAffinityTtlMs,
-    collection?.responsesWebsocketsEnabled,
-    collection?.maxRetryCredentials,
-    collection?.maxRetryIntervalMs,
-    collection?.disableCooling,
-    collection?.immediateSseResponse,
-    collection?.maxConcurrentImageRequests,
-    collection?.maxAccountConcurrency,
-    collection?.accountConcurrencyWaitMs,
-    collection?.timeouts,
-    collection?.activeTimeoutPresetId,
-  ]);
-
-  useEffect(() => {
-    if (modelIds.length === 0) {
-      setSelectedModelId("");
-      return;
-    }
     setSelectedModelId((current) =>
-      modelIds.includes(current) ? current : modelIds[0],
+      modelIds.includes(current) ? current : modelIds[0] ?? "",
     );
   }, [modelIds]);
 
@@ -1583,12 +1492,6 @@ export function useCodexApiServicePageController() {
     const node = testChatScrollRef.current;
     scrollElementTo(node, { top: node?.scrollHeight ?? 0 });
   }, [testChatMessages, testDialogOpen]);
-
-  useEffect(() => {
-    if (!pricingModalOpen) return;
-    setPricingDrafts(modelPricingRows.map(modelPricingDraftFromRow));
-    setPricingError("");
-  }, [modelPricingRows, pricingModalOpen]);
 
   const runAction = async (
     task: () => Promise<unknown>,
@@ -1604,6 +1507,14 @@ export function useCodexApiServicePageController() {
       return true;
     } catch (err) {
       if (propagateError) throw err;
+      const message = String(err).replace(/^Error:\s*/, "");
+      if (message === "WORKBUDDY_DELEGATE_KEY_ROTATION_UNSUPPORTED") {
+        setError(t(
+          "codex.acpLaunch.managedKeyRotation",
+          "Codex manages this connection key. It cannot be rotated separately.",
+        ));
+        return false;
+      }
       if (
         presentWindowsOperationError({
           error: err,
@@ -1621,6 +1532,20 @@ export function useCodexApiServicePageController() {
       return false;
     } finally {
       setBusy(false);
+    }
+  };
+
+  const runModalAction = async (
+    task: () => Promise<unknown>,
+    successText: string,
+    reportError: (message: string) => void,
+  ) => {
+    reportError("");
+    try {
+      return await runAction(task, successText, true);
+    } catch (err) {
+      reportError(String(err).replace(/^Error:\s*/, ""));
+      return false;
     }
   };
 
@@ -1650,14 +1575,25 @@ export function useCodexApiServicePageController() {
     });
   }, []);
 
+  const resetTestChat = () => {
+    testChatSessionRef.current = null;
+    setTestDialogRunning(false);
+    setTestChatMessages([]);
+    setTestDialogError("");
+  };
+
   const handleToggleEnabled = async (fromDialog = false) => {
     if (!collection) return false;
+    if (collection.enabled) resetTestChat();
     return runAction(
       async () => {
         const next = await codexLocalAccessService.setCodexLocalAccessEnabled(
           !collection.enabled,
         );
         setState(next);
+        if (next.projectStateDeferred) {
+          throw new Error(t("codex.sessionManager.repairModal.switchProjectsDeferred"));
+        }
       },
       collection.enabled
         ? t("codex.localAccess.disabledSuccess", "API 服务已停用")
@@ -1714,29 +1650,43 @@ export function useCodexApiServicePageController() {
     setActivating(true);
     setError("");
     setNotice("");
-    try {
+    const activate = async () => {
       const next = await codexLocalAccessService.activateCodexLocalAccess();
       if (!mountedRef.current) return;
       setState(next);
       await fetchCurrentAccount();
       await refreshApiServiceCurrent();
+      if (next.terminalLaunchError) {
+        setError(t("codex.localAccess.terminalLaunchFailed", { error: next.terminalLaunchError }));
+        return;
+      }
+      if (next.projectStateDeferred) {
+        setError(t("codex.sessionManager.repairModal.switchProjectsDeferred"));
+        return;
+      }
       setNotice(
         next.recovering ? "" : t("codex.localAccess.activateSuccess", "已切换到 API 服务"),
       );
+    };
+    try {
+      await activate();
     } catch (err) {
       if (!mountedRef.current) return;
+      if (isCodexLaunchUnconfirmed(err)) {
+        // The shared launch progress dialog owns confirmation of the client.
+        // Read the API Service state since it was already activated.
+        void Promise.all([reloadState(), fetchCurrentAccount(), refreshApiServiceCurrent()])
+          .catch((refreshError) => {
+            if (mountedRef.current) setError(String(refreshError).replace(/^Error:\s*/, ""));
+          });
+        return;
+      }
       if (
         presentWindowsOperationError({
           error: err,
           operation: "start_sidecar",
-          summary: t("codex.localAccess.activateAction", "启动 API 服务"),
-          retry: async () => {
-            const next = await codexLocalAccessService.activateCodexLocalAccess();
-            if (!mountedRef.current) return;
-            setState(next);
-            await fetchCurrentAccount();
-            await refreshApiServiceCurrent();
-          },
+          summary: t("codex.apiService.useInCodex"),
+          retry: activate,
         })
       ) {
         return;
@@ -1755,18 +1705,15 @@ export function useCodexApiServicePageController() {
   };
 
   const handleCloseTestDialog = () => {
-    if (testDialogRunning) return;
     setTestDialogOpen(false);
   };
 
   const clearTestChat = () => {
-    if (testDialogRunning) return;
-    setTestChatMessages([]);
-    setTestDialogError("");
+    if (!testChatSessionRef.current) resetTestChat();
   };
 
   const handleSendTestChatMessage = async () => {
-    if (testDialogRunning) return;
+    if (testChatSessionRef.current || testCatalog.loading || testCatalog.error) return;
     const content = testChatInput.trim();
     if (!content) {
       setTestDialogError(
@@ -1774,7 +1721,7 @@ export function useCodexApiServicePageController() {
       );
       return;
     }
-    if (!selectedModelId) {
+    if (!testCatalog.modelId) {
       setTestDialogError(
         t("codex.localAccess.testChatModelRequired", "请选择模型 ID"),
       );
@@ -1788,9 +1735,8 @@ export function useCodexApiServicePageController() {
     setTestChatInput("");
     setTestDialogError("");
     setTestDialogRunning(true);
-    const sessionId = `api-service-test-${Date.now()}-${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
+    const sessionId = `api-service-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    testChatSessionRef.current = sessionId;
     let unlisten: (() => void) | null = null;
     try {
       const apiMessages: CodexLocalAccessChatMessage[] = nextMessages
@@ -1803,7 +1749,7 @@ export function useCodexApiServicePageController() {
         "codex-local-access-chat-test-stream",
         (event) => {
           const payload = event.payload;
-          if (payload.sessionId !== sessionId) return;
+          if (payload.sessionId !== sessionId || testChatSessionRef.current !== sessionId) return;
           if (payload.type === "delta") {
             const chunk = payload.content ?? payload.reasoning ?? "";
             if (!chunk) return;
@@ -1837,8 +1783,9 @@ export function useCodexApiServicePageController() {
                 message.id === assistantMessage.id
                   ? {
                       ...message,
+                      imageDataUrl: payload.imageDataUrl,
                       content:
-                        message.content ||
+                        payload.imageDataUrl ? "" : message.content ||
                         t(
                           "codex.localAccess.testChatEmptyResponse",
                           "响应为空",
@@ -1851,19 +1798,24 @@ export function useCodexApiServicePageController() {
           }
         },
       );
+      if (testChatSessionRef.current !== sessionId) return;
       await codexLocalAccessService.streamCodexLocalAccessChatTest(
         sessionId,
-        selectedModelId,
+        testCatalog.modelId,
         apiMessages,
       );
     } catch (err) {
+      if (testChatSessionRef.current !== sessionId) return;
       setTestDialogError(String(err).replace(/^Error:\s*/, ""));
       setTestChatMessages((current) =>
         current.filter((message) => message.id !== assistantMessage.id),
       );
     } finally {
       unlisten?.();
-      setTestDialogRunning(false);
+      if (testChatSessionRef.current === sessionId) {
+        testChatSessionRef.current = null;
+        setTestDialogRunning(false);
+      }
     }
   };
 
@@ -1898,39 +1850,17 @@ export function useCodexApiServicePageController() {
     );
   };
 
-  const handleKillPort = async () => {
-    setPortKilling(true);
+  const {
+    requestPortRecovery: openPortRecovery,
+    portRecoveryDialog,
+    portRecoveryBusy: portKilling,
+  } = useCodexLocalAccessPortRecovery(collection?.port, (next, message) => {
+    setState(next);
     setError("");
-    setNotice("");
-    try {
-      const result = await codexLocalAccessService.killCodexLocalAccessPort();
-      setState(result.state);
-      setNotice(
-        t("codex.localAccess.killPortSuccessUnknown", "API 服务端口已清理"),
-      );
-    } catch (err) {
-      const retryKillPort = async () => {
-        const result = await codexLocalAccessService.killCodexLocalAccessPort();
-        setState(result.state);
-      };
-      if (
-        presentWindowsOperationError({
-          error: err,
-          operation: "stop_process",
-          summary: t("codex.localAccess.killPortTitle", "清理 API 服务端口"),
-          retry: retryKillPort,
-          manualContinue: retryKillPort,
-        })
-      ) {
-        return;
-      }
-      setError(String(err).replace(/^Error:\s*/, ""));
-    } finally {
-      setPortKilling(false);
-    }
-  };
+    setNotice(message);
+  });
 
-  const { restarting: sidecarRestarting, restart: handleRestartSidecar } = useCodexApiServiceRestart({
+  const { restarting: sidecarRestarting, restart: restartSidecar } = useCodexApiServiceRestart({
     t, onState: setState, onError: setError, onNotice: setNotice,
     presentError: (error, retry) => presentWindowsOperationError({
       error, operation: "start_sidecar",
@@ -1938,8 +1868,11 @@ export function useCodexApiServicePageController() {
     }),
   });
 
+  const handleRestartSidecar = () => { resetTestChat(); return restartSidecar(); };
+
   const { openTimeoutSettings, timeoutFocusField, timeoutFieldRef } = useCodexTimeoutSettingsNavigation(() => {
     setTimeoutsError("");
+    setReceiveTimeoutError(null);
     setSelectedTimeoutPresetId(collection?.activeTimeoutPresetId || "long_wait");
     setTimeoutPresetNameDraft("");
     setTimeoutDrafts(timeoutDraftsFromValue(collection?.timeouts));
@@ -1990,46 +1923,25 @@ export function useCodexApiServicePageController() {
 
   const saveMembers = async (
     accountIds: string[],
-    restrictFreeAccounts: boolean,
     backupAccountIds?: string[],
     preferredAccountIds?: string[],
     imageGenerationAccountPolicies?: Record<string, CodexLocalAccessImageGenerationPolicy>,
+    officialAccountBindings?: Record<string, string>,
+    sessionAffinity?: boolean,
+    sessionAffinityTtlMs?: number,
+    sessionIdentityMappingEnabled?: boolean,
+    switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode,
+    chatClientToolSearch?: boolean,
   ) => {
-    const filteredAccountIds =
-      accountIds.length === 0
-        ? []
-        : filterCodexLocalAccessAccountIds(
-            accountIds,
-            accounts,
-            restrictFreeAccounts,
-          );
-
-    if (accountIds.length > 0 && filteredAccountIds.length === 0) {
-      throw new Error(
-        t(
-          "codex.localAccess.noEligibleAccountsSelected",
-          "所选账号不在当前环境中，或不符合 API 服务条件。请先在当前环境导入可用 Codex 账号后再添加。",
-        ),
-      );
-    }
-
-    const filteredAccountIdSet = new Set(filteredAccountIds);
-    const nextBackupAccountIds = (backupAccountIds ?? []).filter((id) =>
-      filteredAccountIdSet.has(id),
-    );
-    const nextPreferredAccountIds = (preferredAccountIds ?? []).filter((id) =>
-      filteredAccountIdSet.has(id),
-    );
-
-    const next = await codexLocalAccessService.saveCodexLocalAccessAccounts(
-      filteredAccountIds,
-      restrictFreeAccounts,
-      nextBackupAccountIds,
-      nextPreferredAccountIds,
-      undefined,
-      undefined,
+    const next = await saveCodexApiServiceMembers(accountIds, accounts, collection, {
+      backupAccountIds,
+      preferredAccountIds,
+      sessionAffinity,
+      sessionAffinityTtlMs,
       imageGenerationAccountPolicies,
-    );
+      officialAccountBindings,
+      sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
+    }, t);
     setState(next);
     void fetchAccounts().catch((error) => {
       console.error(
@@ -2037,11 +1949,11 @@ export function useCodexApiServicePageController() {
         error,
       );
     });
+    return next;
   };
 
   const handleSaveMembers = async (
     accountIds: string[],
-    restrictFreeAccounts: boolean,
     backupAccountIds?: string[],
     preferredAccountIds?: string[],
   ) => {
@@ -2049,7 +1961,6 @@ export function useCodexApiServicePageController() {
       () =>
         saveMembers(
           accountIds,
-          restrictFreeAccounts,
           backupAccountIds,
           preferredAccountIds,
         ),
@@ -2074,27 +1985,34 @@ export function useCodexApiServicePageController() {
 
   const handleSaveMembersFromModal = async (
     accountIds: string[],
-    restrictFreeAccounts: boolean,
     backupAccountIds?: string[],
     preferredAccountIds?: string[],
     imageGenerationAccountPolicies?: Record<string, CodexLocalAccessImageGenerationPolicy>,
+    officialAccountBindings?: Record<string, string>,
+    sessionAffinity?: boolean,
+    sessionAffinityTtlMs?: number,
+    sessionIdentityMappingEnabled?: boolean,
+    switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode,
+    chatClientToolSearch?: boolean,
   ) => {
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      await saveMembers(
+      const next = await saveMembers(
         accountIds,
-        restrictFreeAccounts,
         backupAccountIds,
         preferredAccountIds,
         imageGenerationAccountPolicies,
+        officialAccountBindings,
+        sessionAffinity,
+        sessionAffinityTtlMs,
+        sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
       );
-      setNotice(t("codex.localAccess.saveSuccess", "API 服务集合已更新"));
-    } catch (err) {
-      const message = String(err).replace(/^Error:\s*/, "");
-      setError(message);
-      throw new Error(message);
+      if (!next.skippedAccounts?.length) {
+        setNotice(t("codex.localAccess.saveSuccess", "API 服务集合已更新"));
+      }
+      return next;
     } finally {
       setBusy(false);
     }
@@ -2128,9 +2046,9 @@ export function useCodexApiServicePageController() {
 
   const handleRemoveMember = async (accountId: string) => {
     if (!collection) return;
-    const remainingIds = collection.accountIds.filter(
-      (item) => item !== accountId,
-    );
+    const row = localAccessAccounts.find((account) => account.id === accountId);
+    const removedIds = new Set(row ? codexServiceRelatedEndpointIds(row, localAccessAccounts) : [accountId]);
+    const remainingIds = collection.accountIds.filter((item) => !removedIds.has(item));
     const remainingSet = new Set(remainingIds);
     const backupAccountIds = (collection.customRoutingRules ?? [])
       .filter((rule) => rule.isBackup && remainingSet.has(rule.accountId))
@@ -2140,13 +2058,12 @@ export function useCodexApiServicePageController() {
       .map((rule) => rule.accountId);
     await handleSaveMembers(
       remainingIds,
-      collection.restrictFreeAccounts,
       backupAccountIds,
       preferredAccountIds,
     );
   };
 
-  const handleCreateApiKey = async () => {
+  const handleCreateApiKey = async (poolId?: string) => {
     const nextIndex = (collection?.apiKeys.length ?? 0) + 1;
     await runAction(
       async () => {
@@ -2155,12 +2072,54 @@ export function useCodexApiServicePageController() {
             index: nextIndex,
             defaultValue: "Client {{index}}",
           }),
+          poolId,
         );
         setState(next);
       },
       t("codex.localAccess.apiKeyCreateSuccess", "API Key 已创建"),
     );
   };
+
+  const handleSaveAccountPool = (poolId: string | null, label: string, accountIds: string[]) =>
+    runAction(async () => {
+      setState(await codexLocalAccessService.saveCodexLocalAccessAccountPool(poolId, label, accountIds));
+    }, t("codex.apiService.accountPools.saved"));
+
+  const handleDeleteAccountPool = (poolId: string) =>
+    runAction(async () => {
+      const next = await codexLocalAccessService.deleteCodexLocalAccessAccountPool(poolId);
+      setState(next);
+      setApiKeyPolicyDrafts((drafts) => {
+        const nextDrafts = { ...drafts };
+        const linkedKeyIds = new Set(collection?.apiKeys.filter((key) => key.accountPoolId === poolId)
+          .map((key) => key.id));
+        for (const key of next.collection?.apiKeys ?? []) {
+          if (linkedKeyIds.has(key.id) && nextDrafts[key.id]) {
+            nextDrafts[key.id] = {
+              ...nextDrafts[key.id], accountIds: key.accountIds ?? [], inheritAccountPool: false,
+            };
+          }
+        }
+        return nextDrafts;
+      });
+    }, t("codex.apiService.accountPools.removed"));
+
+  const handleDetachApiKeyAccountPool = (keyId: string) =>
+    runAction(async () => {
+      const next = await codexLocalAccessService.detachCodexLocalAccessApiKeyFromPool(keyId);
+      setState(next);
+      const key = next.collection?.apiKeys.find((key) => key.id === keyId);
+      if (key) {
+        setApiKeyPolicyDrafts((drafts) => ({
+          ...drafts,
+          [keyId]: {
+            ...(drafts[keyId] ?? apiKeyPolicyDraftFromValue(key)),
+            accountIds: key.accountIds ?? [],
+            inheritAccountPool: false,
+          },
+        }));
+      }
+    }, t("codex.apiService.accountPools.detached"));
 
   const handleSaveApiKeyLabel = async (
     apiKeyId: string,
@@ -2183,11 +2142,18 @@ export function useCodexApiServicePageController() {
   };
 
   const handleSaveApiKeyPolicy = async (apiKeyId: string) => {
+    setError("");
     const draft = apiKeyPolicyDrafts[apiKeyId];
     if (!draft) return;
     const apiKey = collection?.apiKeys.find((item) => item.id === apiKeyId);
     if (!apiKey) return;
     const tokenLimit = parseTokenLimitDraft(draft.tokenLimit);
+    const budget = parseBudgetDraft(draft.budget);
+    if (!budget) {
+      const field = document.getElementById(codexApiKeyInspectionCardId(apiKeyId))?.querySelector<HTMLInputElement>('[aria-invalid="true"]');
+      field?.focus(); field?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     if (!Number.isFinite(tokenLimit)) {
       setError(
         t(
@@ -2199,7 +2165,6 @@ export function useCodexApiServicePageController() {
     }
     const accountIds = reconcileCodexApiKeyScopeAccountIds({
       accounts: localAccessAccounts,
-      restrictFreeAccounts: collection?.restrictFreeAccounts ?? true,
       persistedAccountIds: apiKey.accountIds ?? [],
       draftAccountIds: draft.accountIds,
     });
@@ -2215,7 +2180,7 @@ export function useCodexApiServicePageController() {
       );
       return;
     }
-    if (!draft.inheritAccountPool && accountIds.length === 0) {
+    if (!apiKey.accountPoolId && !draft.inheritAccountPool && accountIds.length === 0) {
       setError(
         t(
           "codex.apiService.keys.accountScopeRequired",
@@ -2230,11 +2195,16 @@ export function useCodexApiServicePageController() {
           apiKeyId,
           {
             tokenLimit,
+            budget,
             modelPrefix: draft.modelPrefix.trim(),
             allowedModels: parseModelRuleText(draft.allowedModels),
             excludedModels: parseModelRuleText(draft.excludedModels),
-            accountIds,
-            inheritAccountPool: draft.inheritAccountPool,
+            switchNoticeMode: draft.switchNoticeMode,
+            maxReasoningEffort: draft.maxReasoningEffort,
+            ...(apiKey.accountPoolId ? {} : {
+              accountIds,
+              inheritAccountPool: draft.inheritAccountPool,
+            }),
           },
         );
         setState(next);
@@ -2306,6 +2276,18 @@ export function useCodexApiServicePageController() {
   };
 
   const handleRotateApiKey = async (apiKeyId: string) => {
+    // An older rendered row/handler must still consult the latest rendered page state.
+    const rejectManagedRotation = () => {
+      const key = latestStateRef.current?.collection?.apiKeys.find((item) => item.id === apiKeyId);
+      if (!key?.workbuddyDelegate) return false;
+      setNotice("");
+      setError(t(
+        "codex.acpLaunch.managedKeyRotation",
+        "Codex manages this connection key. It cannot be rotated separately.",
+      ));
+      return true;
+    };
+    if (rejectManagedRotation()) return;
     const confirmed = await confirmDialog(
       t(
         "codex.localAccess.apiKeyRotateConfirm",
@@ -2318,7 +2300,7 @@ export function useCodexApiServicePageController() {
         cancelLabel: t("common.cancel", "取消"),
       },
     );
-    if (!confirmed) return;
+    if (!confirmed || rejectManagedRotation()) return;
     await runAction(
       async () => {
         const next =
@@ -2387,6 +2369,7 @@ export function useCodexApiServicePageController() {
   };
 
   const resetAccountModelRuleDraftsFromCollection = () => {
+    setAccountModelRuleError("");
     setAccountModelRuleDrafts(
       Object.fromEntries(
         (collection?.accountModelRules ?? []).map((rule) => [
@@ -2495,7 +2478,10 @@ export function useCodexApiServicePageController() {
       windows: Record<string, number>;
     }> = [];
     for (const account of mappingMemberAccounts) {
-      const rows = accountModelMappingDrafts[account.id] ?? [];
+      const rows = accountModelMappingDrafts[account.id];
+      if (!rows || JSON.stringify(rows) === JSON.stringify(mappingDraftsFromAccount(account))) {
+        continue;
+      }
       const mappings: CodexApiModelMapping[] = [];
       const drafts: Record<string, string> = {
         ...(account.api_model_context_windows
@@ -2541,7 +2527,7 @@ export function useCodexApiServicePageController() {
       if (!parsedWindows.ok) {
         setAccountModelMappingError(
           t(
-            "codex.api.modelCatalog.contextWindowInvalid",
+            "codex.experimentalModelCatalog.models.validation.contextWindow",
             "上下文窗口必须是大于 0 的整数",
           ),
         );
@@ -2553,7 +2539,7 @@ export function useCodexApiServicePageController() {
         windows: parsedWindows.windows,
       });
     }
-    await runAction(
+    await runModalAction(
       async () => {
         for (const payload of payloads) {
           await updateCodexAccountApiModelMappings(
@@ -2569,6 +2555,7 @@ export function useCodexApiServicePageController() {
         "codex.apiService.accountModelMappings.saveSuccess",
         "账号模型映射已保存",
       ),
+      setAccountModelMappingError,
     );
   };
 
@@ -2582,7 +2569,7 @@ export function useCodexApiServicePageController() {
       }))
       .filter((rule) => rule.excludedModels.length > 0);
 
-    await runAction(
+    await runModalAction(
       async () => {
         const next =
           await codexLocalAccessService.updateCodexLocalAccessAccountModelRules(
@@ -2595,12 +2582,14 @@ export function useCodexApiServicePageController() {
         "codex.apiService.accountModelRules.saveSuccess",
         "账号模型禁用规则已保存",
       ),
+      setAccountModelRuleError,
     );
   };
 
   const handleOpenPricingModal = () => {
     setPricingDrafts(modelPricingRows.map(modelPricingDraftFromRow));
     setPricingError("");
+    setPricingIssue(null);
     setPricingModalOpen(true);
   };
 
@@ -2609,6 +2598,8 @@ export function useCodexApiServicePageController() {
     field: ModelPricingDraftField,
     value: string,
   ) => {
+    setPricingIssue(null);
+    setPricingError("");
     setPricingDrafts((current) =>
       current.map((item) =>
         item.modelId === modelId ? updateModelPricingDraft(item, field, value) : item,
@@ -2620,6 +2611,8 @@ export function useCodexApiServicePageController() {
     const preset = state?.modelPricingPresets.find(
       (item) => item.modelId.toLowerCase() === modelId.toLowerCase(),
     );
+    setPricingIssue(null);
+    setPricingError("");
     setPricingDrafts((current) =>
       current.map((item) =>
         item.modelId === modelId
@@ -2640,12 +2633,15 @@ export function useCodexApiServicePageController() {
               ),
               standardLongInputUsdPerMillion: formatPriceDraftValue(
                 preset?.standardLongInputUsdPerMillion ?? null,
+                true,
               ),
               standardLongCachedInputUsdPerMillion: formatPriceDraftValue(
                 preset?.standardLongCachedInputUsdPerMillion ?? null,
+                true,
               ),
               standardLongOutputUsdPerMillion: formatPriceDraftValue(
                 preset?.standardLongOutputUsdPerMillion ?? null,
+                true,
               ),
               priorityInputUsdPerMillion: formatPriceDraftValue(
                 preset?.priorityInputUsdPerMillion ?? null,
@@ -2656,6 +2652,8 @@ export function useCodexApiServicePageController() {
               priorityOutputUsdPerMillion: formatPriceDraftValue(
                 preset?.priorityOutputUsdPerMillion ?? null,
               ),
+              fastLongInput: '', fastLongCachedInput: '', fastLongOutput: '',
+              ultrafastLongInput: '', ultrafastLongCachedInput: '', ultrafastLongOutput: '',
               custom: false,
             }
           : item,
@@ -2664,6 +2662,8 @@ export function useCodexApiServicePageController() {
   };
 
   const handleSaveModelPricings = async () => {
+    setPricingIssue(null);
+    setPricingError("");
     if (pricingRepriceActive) {
       setPricingError(
         t(
@@ -2756,9 +2756,21 @@ export function useCodexApiServicePageController() {
         draft.priorityOutputUsdPerMillion,
         true,
       );
+      const fastLongOverride = {
+        input: parsePriceDraftValue(draft.fastLongInput ?? '', true),
+        cachedInput: parsePriceDraftValue(draft.fastLongCachedInput ?? '', true),
+        output: parsePriceDraftValue(draft.fastLongOutput ?? '', true),
+      };
+      const ultrafastLongOverride = {
+        input: parsePriceDraftValue(draft.ultrafastLongInput ?? '', true),
+        cachedInput: parsePriceDraftValue(draft.ultrafastLongCachedInput ?? '', true),
+        output: parsePriceDraftValue(draft.ultrafastLongOutput ?? '', true),
+      };
+      const longSpeedRates = [...Object.values(fastLongOverride), ...Object.values(ultrafastLongOverride)];
+      const hasLongSpeedRates = longSpeedRates.some((rate) => rate !== null);
       const preset = presetMap.get(draft.modelId.toLowerCase());
       const unsetUnknown =
-        !preset &&
+        !preset && !hasLongSpeedRates &&
         draft.longContextThresholdTokens.trim() === "" &&
         draft.inputUsdPerMillion.trim() === "" &&
         draft.cachedInputUsdPerMillion.trim() === "" &&
@@ -2776,6 +2788,7 @@ export function useCodexApiServicePageController() {
       // 仅当用户填写了内容但不是正整数（解析为 NaN）时才拦截。
       // 若填写了任一长上下文价格档，则必须同时提供合法阈值。
       const hasLongContextTier =
+        hasLongSpeedRates ||
         (standardLongInput != null && Number.isFinite(standardLongInput)) ||
         (standardLongOutput != null && Number.isFinite(standardLongOutput)) ||
         (standardLongCached != null && Number.isFinite(standardLongCached));
@@ -2784,30 +2797,26 @@ export function useCodexApiServicePageController() {
           !Number.isFinite(longContextThresholdTokens)
         : longContextThresholdTokens != null &&
           !Number.isFinite(longContextThresholdTokens);
-      const inputInvalid = input === null || !Number.isFinite(input);
-      const cachedInvalid = cached !== null && !Number.isFinite(cached);
-      const outputInvalid = output === null || !Number.isFinite(output);
-      const tierInvalid =
-        (standardLongInput !== null && !Number.isFinite(standardLongInput)) ||
-        (standardLongOutput !== null &&
-          !Number.isFinite(standardLongOutput)) ||
-        (standardLongCached !== null && !Number.isFinite(standardLongCached)) ||
-        (priorityInput !== null && !Number.isFinite(priorityInput)) ||
-        (priorityOutput !== null && !Number.isFinite(priorityOutput)) ||
-        (priorityCached !== null && !Number.isFinite(priorityCached));
-      if (
-        tokenInvalid ||
-        inputInvalid ||
-        cachedInvalid ||
-        outputInvalid ||
-        tierInvalid
-      ) {
-        setPricingError(
-          t(
-            "codex.apiService.models.pricingInvalid",
-            "价格必须是大于或等于 0 的数字，Token 阈值必须是正整数",
-          ),
-        );
+      // Optional fields parse to null when left blank, NaN for invalid input.
+      const invalidRate = ([
+        ["cachedInputUsdPerMillion", cached],
+        ["standardLongInputUsdPerMillion", standardLongInput],
+        ["standardLongCachedInputUsdPerMillion", standardLongCached],
+        ["standardLongOutputUsdPerMillion", standardLongOutput],
+        ["priorityInputUsdPerMillion", priorityInput],
+        ["priorityCachedInputUsdPerMillion", priorityCached],
+        ["priorityOutputUsdPerMillion", priorityOutput],
+        ["fastLongInput", fastLongOverride.input],
+        ["fastLongCachedInput", fastLongOverride.cachedInput],
+        ["fastLongOutput", fastLongOverride.output],
+        ["ultrafastLongInput", ultrafastLongOverride.input],
+        ["ultrafastLongCachedInput", ultrafastLongOverride.cachedInput],
+        ["ultrafastLongOutput", ultrafastLongOverride.output],
+      ] as const).find(([, rate]) => rate !== null && !Number.isFinite(rate))?.[0];
+      const field = !Number.isFinite(input) ? "inputUsdPerMillion" : !Number.isFinite(output) ? "outputUsdPerMillion"
+        : tokenInvalid ? "longContextThresholdTokens" : invalidRate;
+      if (field) {
+        setPricingIssue({ modelId: draft.modelId, field });
         return;
       }
       const allZero =
@@ -2822,7 +2831,7 @@ export function useCodexApiServicePageController() {
         priorityInput === 0 &&
         priorityOutput === 0 &&
         (priorityCached == null || priorityCached === 0);
-      if ((preset && sameAsPreset(draft, preset)) || allZero) {
+      if (!hasLongSpeedRates && ((preset && sameAsPreset(draft, preset)) || allZero)) {
         continue;
       }
       nextPricings.push({
@@ -2838,7 +2847,9 @@ export function useCodexApiServicePageController() {
         priorityInputUsdPerMillion: priorityInput,
         priorityOutputUsdPerMillion: priorityOutput,
         priorityCachedInputUsdPerMillion: priorityCached,
-        // priority_long_* is not a product tier; keep wire fields cleared.
+        fastLongOverride,
+        ultrafastLongOverride,
+        // The legacy fields were derived presets, not stored user overrides.
         priorityLongInputUsdPerMillion: null,
         priorityLongOutputUsdPerMillion: null,
         priorityLongCachedInputUsdPerMillion: null,
@@ -2846,7 +2857,7 @@ export function useCodexApiServicePageController() {
     }
     setPricingError("");
     setPricingRepriceProgress(null);
-    await runAction(
+    const saved = await runModalAction(
       async () => {
         const next =
           await codexLocalAccessService.updateCodexLocalAccessModelPricings(
@@ -2855,27 +2866,29 @@ export function useCodexApiServicePageController() {
         setState(next);
       },
       t("codex.apiService.models.pricingSaved", "价格设置已保存"),
+      setPricingError,
     );
+    if (saved) {
+      const customModelIds = new Set(nextPricings.map((item) => item.modelId.toLowerCase()));
+      setPricingDrafts((current) => current === pricingDrafts
+        ? current.map((item) => ({ ...item, custom: customModelIds.has(item.modelId.toLowerCase()) }))
+        : current);
+    }
   };
 
   const handleRepriceRequestLogs = async () => {
-    setBusy(true);
-    setPricingError("");
+    if (pricingRepriceActive) return;
+    setManualRepriceRunning(true);
+    setTimeoutsError("");
     setNotice("");
     try {
-      const next =
-        await codexLocalAccessService.repriceCodexLocalAccessRequestLogs();
-      setState(next);
-      setNotice(
-        t(
-          "codex.apiService.models.pricingRepriced",
-          "历史估值已按当前价格重算",
-        ),
-      );
+      const { stats } = await codexLocalAccessService.repriceCodexLocalAccessRequestLogs();
+      setState((current) => current && { ...current, stats });
+      setNotice((current) => current || t("codex.apiService.models.pricingRepriced", "历史估值已按当前价格重算"));
     } catch (err) {
-      setPricingError(String(err).replace(/^Error:\s*/, ""));
+      setTimeoutsError(String(err).replace(/^Error:\s*/, ""));
     } finally {
-      setBusy(false);
+      setManualRepriceRunning(false);
     }
   };
 
@@ -2977,9 +2990,12 @@ export function useCodexApiServicePageController() {
         async () => {
           const next =
             await codexLocalAccessService.updateCodexLocalAccessRoutingOptions({
+              sessionIdentityMappingEnabled: sessionIdentityMappingEnabledDraft,
               sessionAffinity: sessionAffinityDraft,
               sessionAffinityTtlMs: sessionAffinityTtlSeconds * 1000,
+              chatClientToolSearch: chatClientToolSearchDraft,
               responsesWebsocketsEnabled: responsesWebsocketsEnabledDraft,
+              switchNoticeMode: switchNoticeModeDraft,
               maxRetryCredentials,
               maxRetryIntervalMs: maxRetryIntervalSeconds * 1000,
               disableCooling: disableCoolingDraft,
@@ -2998,21 +3014,27 @@ export function useCodexApiServicePageController() {
   };
 
   const updateTimeoutDraft = (
-    key: keyof CodexLocalAccessTimeouts,
+    key: keyof typeof timeoutDrafts,
     value: string,
   ) => {
     setTimeoutsError("");
+    setReceiveTimeoutError(null);
     setTimeoutDrafts((current) => ({ ...current, [key]: value }));
   };
 
   const handleResetTimeoutDrafts = () => {
     setTimeoutsError("");
+    setReceiveTimeoutError(null);
     setSelectedTimeoutPresetId("long_wait");
     setTimeoutDrafts(timeoutDraftsFromValue());
   };
 
   const parseTimeoutDraftPayload = (): CodexLocalAccessTimeouts | null => {
-    const secondFields: Array<keyof CodexLocalAccessTimeouts> = [
+    setTimeoutsError("");
+    setReceiveTimeoutError(null);
+    const secondFields: Array<keyof typeof timeoutDrafts> = [
+      "legacyRequestReadTimeoutMs",
+      "websocketFragmentTimeoutMs",
       "sidecarStreamOpenTimeoutMs",
       "sidecarStreamIdleTimeoutMs",
       "sidecarImageStreamOpenTimeoutMs",
@@ -3025,15 +3047,19 @@ export function useCodexApiServicePageController() {
     const parsedSeconds = new Map<keyof CodexLocalAccessTimeouts, number>();
     for (const key of secondFields) {
       const max = key === "websocketIdleTimeoutMs" ? 1800 : 600;
-      const parsed = parseIntegerDraft(timeoutDrafts[key], 1, max);
-      if (parsed === null) {
-        setTimeoutsError(
-          t("codex.apiService.validation.numberRange", {
-            min: 1,
-            max,
-            defaultValue: "请输入 {{min}} 到 {{max}} 之间的数字",
-          }),
-        );
+      const raw = timeoutDrafts[key];
+      const receiveField = key === "legacyRequestReadTimeoutMs" || key === "websocketFragmentTimeoutMs";
+      const parsed = receiveField ? Number(raw) : parseIntegerDraft(raw, 1, max);
+      if (parsed === null || !Number.isFinite(parsed) || parsed < 1 || parsed > max) {
+        const message = t("codex.apiService.validation.numberRange", {
+          min: 1,
+          max,
+        });
+        if (receiveField) {
+          setReceiveTimeoutError({ field: key, message });
+        } else {
+          setTimeoutsError(message);
+        }
         return null;
       }
       parsedSeconds.set(key, parsed);
@@ -3162,6 +3188,12 @@ export function useCodexApiServicePageController() {
       return null;
     }
     const payload: CodexLocalAccessTimeouts = {
+      legacyRequestReadTimeoutMs:
+        Math.round((parsedSeconds.get("legacyRequestReadTimeoutMs") ?? 60) * 1000),
+      legacyUpstreamConnectTimeoutMs:
+        collection?.timeouts?.legacyUpstreamConnectTimeoutMs ?? 60000,
+      websocketFragmentTimeoutMs:
+        Math.round((parsedSeconds.get("websocketFragmentTimeoutMs") ?? 60) * 1000),
       sidecarStreamOpenTimeoutMs:
         (parsedSeconds.get("sidecarStreamOpenTimeoutMs") ?? 10) * 1000,
       sidecarStreamIdleTimeoutMs:
@@ -3192,9 +3224,10 @@ export function useCodexApiServicePageController() {
   };
 
   const handleSaveTimeouts = async () => {
+    setTimeoutsError("");
     const payload = parseTimeoutDraftPayload();
     if (!payload) return;
-    await runAction(
+    await runModalAction(
       async () => {
         const next =
           await codexLocalAccessService.updateCodexLocalAccessTimeouts(
@@ -3205,6 +3238,7 @@ export function useCodexApiServicePageController() {
         setTimeoutsModalOpen(false);
       },
       t("codex.apiService.timeouts.saved", "超时与重试已保存"),
+      setTimeoutsError,
     );
   };
 
@@ -3221,6 +3255,7 @@ export function useCodexApiServicePageController() {
       : collection?.timeoutPresets.find((item) => item.id === presetId);
     if (!preset) return;
     setTimeoutsError("");
+    setReceiveTimeoutError(null);
     setSelectedTimeoutPresetId(preset.id);
     setTimeoutPresetNameDraft(preset.name);
     setTimeoutDrafts(timeoutDraftsFromValue(preset.timeouts));
@@ -3316,14 +3351,14 @@ export function useCodexApiServicePageController() {
         );
         const next =
           await codexLocalAccessService.updateCodexLocalAccessTimeouts(
-            defaultCodexLocalAccessTimeouts(),
+            builtinTimeoutPresetValue(),
             "long_wait",
           );
         setState(next);
         setSelectedTimeoutPresetId("long_wait");
         setTimeoutPresetNameDraft("");
         setTimeoutDrafts(
-          timeoutDraftsFromValue(defaultCodexLocalAccessTimeouts()),
+          timeoutDraftsFromValue(builtinTimeoutPresetValue()),
         );
       },
       t("codex.apiService.timeouts.presetDeleted", "方案已删除"),
@@ -3379,6 +3414,14 @@ export function useCodexApiServicePageController() {
         "codex.localAccess.routingStrategy.expirySoonFirst",
         "优先近到期",
       ),
+    },
+    {
+      value: "five_hour_reset_soon_first",
+      label: t("codex.localAccess.routingStrategy.fiveHourResetSoonFirst"),
+    },
+    {
+      value: "weekly_reset_soon_first",
+      label: t("common.weeklyResetSoonFirst"),
     },
     {
       value: "custom",
@@ -3443,38 +3486,9 @@ export function useCodexApiServicePageController() {
     }
     return options;
   }, [codexInstances, t]);
-  const serviceTabs: Array<{
-    key: ServiceTab;
-    label: string;
-    icon: ReactNode;
-  }> = [
-    {
-      key: "overview",
-      label: t("codex.apiService.tabs.overview", "服务总览"),
-      icon: <CodexIcon className="tab-icon" />,
-    },
-    {
-      key: "keys",
-      label: t("codex.apiService.tabs.keys", "客户端 Key"),
-      icon: <KeyRound className="tab-icon" />,
-    },
-    {
-      key: "accounts",
-      label: t("codex.apiService.tabs.accounts", "账号池"),
-      icon: <Users className="tab-icon" />,
-    },
-    {
-      key: "models",
-      label: t("codex.apiService.tabs.models", "模型与能力"),
-      icon: <Image className="tab-icon" />,
-    },
-    {
-      key: "logs",
-      label: t("codex.apiService.tabs.logs", "统计与日志"),
-      icon: <Activity className="tab-icon" />,
-    },
-  ];
+  const serviceTabs = serviceTabRegistry(t);
   const statsLogTabs: Array<{ key: StatsLogTab; label: string }> = [
+    ...([{ key: 'usage' as const, label: t('codex.apiService.usage.title') }]),
     { key: "logs", label: t("codex.localAccess.requestLogTitle", "请求日志") },
     {
       key: "accounts",
@@ -3538,6 +3552,12 @@ export function useCodexApiServicePageController() {
         defaultValue: "成功率 {{rate}}%",
       }),
     },
+    {
+      key: "inputText",
+      label: t("codex.apiService.logs.inputTextCharacters"),
+      value: totals?.inputText?.characters.toLocaleString() ?? "—",
+      detail: filteredStatsWindow && totals?.requestCount ? formatInputTextCoverage(totals) : "",
+    },
   ];
   const requestLogEvents = requestLogResult?.events ?? [];
   const requestLogTotal = requestLogResult?.total ?? 0;
@@ -3552,23 +3572,68 @@ export function useCodexApiServicePageController() {
       ? 0
       : Math.min(requestLogTotal, requestLogCurrentPage * requestLogPageSize);
   const hasRequestLogFilters = Boolean(
+    requestLogHighTokensOnly ||
+    requestLogAccountScope ||
     requestLogKindFilter !== "all" ||
     requestLogStatusFilter !== "all" ||
     requestLogInstanceQuery !== "all" ||
+    requestLogSourceKind !== "all" ||
+    requestLogPeerIp.trim() ||
     requestLogModelQuery.trim() ||
+    requestLogSessionQuery.trim() ||
     requestLogAccountQuery.trim() ||
     requestLogApiKeyQuery.trim() ||
     requestLogErrorQuery.trim(),
   );
   const clearRequestLogFilters = () => {
+    setRequestLogAccountScope(null);
+    setRequestLogHighTokensOnly(false);
     setRequestLogKindFilter("all");
     setRequestLogStatusFilter("all");
     setRequestLogModelQuery("");
+    setRequestLogSessionQuery("");
     setRequestLogAccountQuery("");
     setRequestLogApiKeyQuery("");
     setRequestLogInstanceQuery("all");
+    setRequestLogSourceKind("all");
+    setRequestLogPeerIp("");
     setRequestLogErrorQuery("");
   };
+
+  function openRequestOutcome(status: RequestLogStatusFilter) {
+    clearRequestLogFilters();
+    setRequestLogStatusFilter(status);
+    setRequestLogResult(null);
+    setRequestLogPage(1);
+    setStatsLogTab('logs');
+    setActiveTab('logs');
+    setRequestLogRefreshNonce(value => value + 1);
+  }
+
+  const openHighTokenRequests = (scope?: { ids: string[]; name: string }) => {
+    clearRequestLogFilters();
+    setRequestLogAccountScope(scope ?? null);
+    setRequestLogHighTokensOnly(true);
+    setRequestLogPage(1);
+    setStatsLogTab("logs");
+    setActiveTab("logs");
+  };
+
+  useEffect(() => {
+    const apply = () => {
+      const navigation = takeCodexRequestLogsNavigation();
+      if (!navigation) return;
+      clearRequestLogFilters();
+      setRequestLogSessionQuery(navigation.sessionId);
+      setRequestLogPage(1);
+      setActiveTab("logs");
+      setStatsLogTab("logs");
+      setRequestLogRefreshNonce((value) => value + 1);
+    };
+    window.addEventListener(CODEX_REQUEST_LOGS_NAVIGATION, apply);
+    apply();
+    return () => window.removeEventListener(CODEX_REQUEST_LOGS_NAVIGATION, apply);
+  }, []);
 
   return {
     accessScope,
@@ -3586,8 +3651,11 @@ export function useCodexApiServicePageController() {
     accountModelRuleDrafts,
     accountModelRuleSelected,
     accountModelRulesOpen,
+    accountModelRuleError,
     accounts,
     accountsLoaded,
+    healthAccounts,
+    unconfirmedAccountIds,
     activating,
     activeTab,
     addAccountModelMappingRow,
@@ -3605,6 +3673,7 @@ export function useCodexApiServicePageController() {
     busy,
     cleanRequestLogErrorDetail,
     clearRequestLogFilters,
+    openRequestOutcome,
     clearTestChat,
     clientBaseUrlHost,
     clientBaseUrlHostOptions,
@@ -3616,12 +3685,13 @@ export function useCodexApiServicePageController() {
     currentGroup,
     currentPlatformId,
     disableCoolingDraft,
+    baseUrl,
     displayBaseUrl,
     error,
     excludedModelsText,
     expandedApiKeyPolicyIds,
     fillDeepSeekAccountModelMappings,
-    formatAccountTokenUsage,
+    formatInputTextCoverage,
     formatCompactNumber,
     formatDateTime,
     formatLatencyMs,
@@ -3637,11 +3707,15 @@ export function useCodexApiServicePageController() {
     handleCloseTestDialog,
     handleCopy,
     handleCreateApiKey,
+    handleSaveAccountPool,
+    handleDeleteAccountPool,
+    handleDetachApiKeyAccountPool,
     handleCreateTimeoutPreset,
     handleCustomStatsRangeApply,
     handleDeleteApiKey,
     handleDeleteTimeoutPreset,
-    handleKillPort,
+    openPortRecovery,
+    portRecoveryDialog,
     handleOpenAccountModelMappings,
     handleOpenAccountModelRules,
     handleOpenAddAccount,
@@ -3680,7 +3754,6 @@ export function useCodexApiServicePageController() {
     healthModalOpen,
     imageUnavailableCount,
     immediateSseResponseDraft,
-    keyVisible,
     localAccessAccounts,
     mappingDraftsFromAccount,
     mappingMemberAccounts,
@@ -3704,7 +3777,9 @@ export function useCodexApiServicePageController() {
     portKilling,
     pricingDrafts,
     pricingError,
+    pricingIssue,
     pricingModalOpen,
+    manualRepriceRunning,
     pricingRepriceActive,
     pricingRepricePercent,
     pricingRepriceProgress,
@@ -3715,6 +3790,10 @@ export function useCodexApiServicePageController() {
     removeAccountModelMappingRow,
     REQUEST_LOG_PAGE_SIZE_OPTIONS,
     requestKindLabel,
+    openHighTokenRequests,
+    requestLogAccountScope,
+    requestLogTokenThreshold,
+    requestLogHighTokensOnly,
     requestLogAccountQuery,
     requestLogApiKeyQuery,
     requestLogCurrentPage,
@@ -3723,12 +3802,15 @@ export function useCodexApiServicePageController() {
     requestLogEvents,
     requestLogInstanceOptions,
     requestLogInstanceQuery,
+    requestLogSourceKind,
+    requestLogPeerIp,
     requestLogKindFilter,
     requestLogKindOptions,
     requestLogLoaded: requestLogResult !== null,
     requestLogLoading,
     statsDetailsRefreshing,
     requestLogModelQuery,
+    requestLogSessionQuery,
     requestLogPageSize,
     requestLogRangeEnd,
     requestLogRangeStart,
@@ -3739,6 +3821,7 @@ export function useCodexApiServicePageController() {
     resetPricingDraft,
     resolveClientInstanceLabel,
     responsesWebsocketsEnabledDraft,
+    chatClientToolSearchDraft, setChatClientToolSearchDraft,
     routingOptions,
     routingSaving,
     routingStrategy,
@@ -3748,6 +3831,7 @@ export function useCodexApiServicePageController() {
     selectedTimeoutPresetId,
     selectedTimeoutPresetIsCustom,
     serviceTabs,
+    sessionIdentityMappingEnabledDraft,
     sessionAffinityDraft,
     sessionAffinityTtlDraft,
     setAccountModelRuleBulkText,
@@ -3763,9 +3847,9 @@ export function useCodexApiServicePageController() {
     setExcludedModelsText,
     setHealthModalOpen,
     setImmediateSseResponseDraft,
-    setKeyVisible,
     setMaxAccountConcurrencyDraft,
     setMaxConcurrentImageRequestsDraft,
+    setSwitchNoticeModeDraft, switchNoticeModeDraft,
     setMaxRetryCredentialsDraft,
     setMaxRetryIntervalDraft,
     setMemberModalOpen,
@@ -3775,17 +3859,24 @@ export function useCodexApiServicePageController() {
     setPricingModalOpen,
     setProxyInput,
     setRequestLogAccountQuery,
+    setRequestLogAccountScope,
+    setRequestLogTokenThreshold,
+    setRequestLogHighTokensOnly,
     setRequestLogApiKeyQuery,
     setRequestLogErrorQuery,
     setRequestLogInstanceQuery,
+    setRequestLogSourceKind,
+    setRequestLogPeerIp,
     setRequestLogKindFilter,
     setRequestLogModelQuery,
+    setRequestLogSessionQuery,
     setRequestLogPage,
     setRequestLogPageSize,
     setRequestLogStatusFilter,
     setResponsesWebsocketsEnabledDraft,
     setSelectedModelId,
     setSelectedTimeoutPresetId,
+    setSessionIdentityMappingEnabledDraft,
     setSessionAffinityDraft,
     setSessionAffinityTtlDraft,
     setState,
@@ -3812,7 +3903,9 @@ export function useCodexApiServicePageController() {
     testDialogError,
     testDialogOpen,
     testDialogRunning,
+    testCatalog,
     timeoutDrafts,
+    receiveTimeoutError,
     timeoutDraftsFromValue,
     timeoutPresetNameDraft,
     timeoutPresetOptions,
@@ -3830,10 +3923,9 @@ export function useCodexApiServicePageController() {
   };
 }
 
-/** 组合业务 Controller 与独立 View，保持原组件公开调用入口不变。 */
-export function CodexApiServicePage() {
+export function CodexApiServicePage({ active }: { active: boolean }) {
   const controller = useCodexApiServicePageController();
-  return <CodexApiServiceView {...controller} />;
+  return <><CodexApiServiceView {...controller} active={active} />{controller.portRecoveryDialog}</>;
 }
 
 export default CodexApiServicePage;

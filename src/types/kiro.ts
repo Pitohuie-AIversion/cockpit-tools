@@ -49,6 +49,7 @@ export interface KiroAccount {
 
   created_at: number;
   last_used: number;
+  last_switched_at?: number | null;
 
   // 兼容复制自 Windsurf 页面的字段（可选）
   github_login?: string;
@@ -228,7 +229,7 @@ function resolveRawProvider(account: KiroAccount): string | null {
   );
 }
 
-function resolvePlanName(account: KiroAccount): string | null {
+export function resolveKiroPlanName(account: KiroAccount): string | null {
   return (
     account.plan_name?.trim() ||
     account.plan_tier?.trim() ||
@@ -559,7 +560,7 @@ export function getKiroPlanBadgeClass(planType?: string | null): string {
 }
 
 export function getKiroPlanBadge(account: KiroAccount): KiroPlanBadge {
-  const plan = getKiroPlanDisplayName(resolvePlanName(account));
+  const plan = getKiroPlanDisplayName(resolveKiroPlanName(account));
   if (
     plan === 'FREE' ||
     plan === 'PRO' ||
@@ -670,7 +671,7 @@ export function getKiroCreditsSummary(account: KiroAccount): KiroCreditsSummary 
       : promptLeft ?? addOnLeft ?? null;
 
   return {
-    planName: resolvePlanName(account),
+    planName: resolveKiroPlanName(account),
     creditsLeft,
     promptCreditsLeft: promptLeft,
     promptCreditsUsed: promptUsed,

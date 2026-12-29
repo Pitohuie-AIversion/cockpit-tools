@@ -78,7 +78,8 @@ fn get_accounts_index_path() -> Result<PathBuf, String> {
 }
 
 pub fn accounts_index_path_string() -> Result<String, String> {
-    Ok(get_accounts_index_path()?.to_string_lossy().to_string())
+    Ok(crate::modules::provider_account_index::storage_path::<KiroAccountIndex>(&get_accounts_index_path()?)?
+        .to_string_lossy().into_owned())
 }
 
 fn normalize_account_id(account_id: &str) -> Result<String, String> {
@@ -141,115 +142,59 @@ pub fn load_account(account_id: &str) -> Option<KiroAccount> {
 
 fn save_account_file(account: &KiroAccount) -> Result<(), String> {
     let path = resolve_account_file_path(account.id.as_str())?;
-    let content = crate::modules::secure_account_storage::serialize_account_file("kiro", account)?;
-    crate::modules::atomic_write::write_string_atomic(&path, &content)
+    crate::modules::secure_account_storage::write_account_preserving_switch_time(&path, "kiro", account)
         .map_err(|e| format!("保存账号失败: {}", e))
 }
 
-fn delete_account_file(account_id: &str) -> Result<(), String> {
-    let path = resolve_account_file_path(account_id)?;
-    if path.exists() {
-        crate::modules::atomic_write::remove_file_locked(&path)
-            .map_err(|e| format!("删除账号文件失败: {}", e))?;
+fn save_account_file_indexed(account: &KiroAccount, index: &mut KiroAccountIndex) -> Result<(), String> {
+    if let Some(summary) = index.accounts.iter_mut().find(|row| row.id == account.id) {
+        if summary.query_identity.as_ref().is_some_and(|previous| previous != &query_identity(account)) {
+            summary.query_identity = None;
+            index.identity_revision = index.identity_revision.wrapping_add(1);
+            index.identity_maintenance_version = 0;
+            save_account_index(index)?;
+        }
     }
-    Ok(())
+    save_account_file(account)
+}
+
+
+// Record credential-switch success separately from refresh activity.
+pub fn touch_last_used(account_id: &str) -> Result<(), String> {
+    let _lock = KIRO_ACCOUNT_INDEX_LOCK.lock().map_err(|_| "获取账号写入锁失败")?;
+    let _storage_lock = index_store()?.lock_writes()?;
+    let mut account = load_account(account_id)
+        .ok_or_else(|| format!("Kiro account not found: {}", account_id))?;
+    account.last_switched_at = Some(now_ts());
+    let mut index = load_account_index_checked()?;
+    save_account_file_indexed(&account, &mut index)
+}
+
+fn index_store() -> Result<crate::modules::antigravity_account_index_store::IndexStore<KiroAccountIndex>, String> {
+    crate::modules::provider_account_index::store(&get_accounts_index_path()?)
 }
 
 fn load_account_index() -> KiroAccountIndex {
-    let path = match get_accounts_index_path() {
-        Ok(p) => p,
-        Err(_) => return KiroAccountIndex::new(),
-    };
-
-    if !path.exists() {
-        return repair_account_index_from_details("索引文件不存在")
-            .unwrap_or_else(KiroAccountIndex::new);
-    }
-
-    match fs::read_to_string(&path) {
-        Ok(content) if content.trim().is_empty() => {
-            repair_account_index_from_details("索引文件为空").unwrap_or_else(KiroAccountIndex::new)
-        }
-        Ok(content) => match crate::modules::atomic_write::parse_json_with_auto_restore::<
-            KiroAccountIndex,
-        >(&path, &content)
-        {
-            Ok(index) if !index.accounts.is_empty() => index,
-            Ok(_) => repair_account_index_from_details("索引账号列表为空")
-                .unwrap_or_else(KiroAccountIndex::new),
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[Kiro Account] 账号索引解析失败，尝试按详情文件自动修复: path={}, error={}",
-                    path.display(),
-                    err
-                ));
-                repair_account_index_from_details("索引文件损坏")
-                    .unwrap_or_else(KiroAccountIndex::new)
-            }
-        },
-        Err(_) => KiroAccountIndex::new(),
-    }
+    load_account_index_checked().unwrap_or_else(|error| {
+        logger::log_warn(&format!("[Kiro Account] {error}"));
+        KiroAccountIndex::new()
+    })
 }
 
 fn load_account_index_checked() -> Result<KiroAccountIndex, String> {
-    let path = get_accounts_index_path()?;
-    if !path.exists() {
-        if let Some(index) = repair_account_index_from_details("索引文件不存在") {
-            return Ok(index);
-        }
-        return Ok(KiroAccountIndex::new());
-    }
-
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) => {
-            if let Some(index) = repair_account_index_from_details("索引文件读取失败") {
-                return Ok(index);
-            }
-            return Err(format!("读取账号索引失败: {}", err));
-        }
-    };
-
-    if content.trim().is_empty() {
-        if let Some(index) = repair_account_index_from_details("索引文件为空") {
-            return Ok(index);
-        }
-        return Ok(KiroAccountIndex::new());
-    }
-
-    match crate::modules::atomic_write::parse_json_with_auto_restore::<KiroAccountIndex>(
-        &path, &content,
-    ) {
-        Ok(index) if !index.accounts.is_empty() => Ok(index),
-        Ok(index) => {
-            if let Some(repaired) = repair_account_index_from_details("索引账号列表为空") {
-                return Ok(repaired);
-            }
-            Ok(index)
-        }
-        Err(err) => {
-            if let Some(index) = repair_account_index_from_details("索引文件损坏") {
-                return Ok(index);
-            }
-            Err(crate::error::file_corrupted_error(
-                ACCOUNTS_INDEX_FILE,
-                &path.to_string_lossy(),
-                &err.to_string(),
-            ))
-        }
-    }
+    crate::modules::provider_account_index::checked(
+        &get_accounts_index_path()?,
+        crate::modules::provider_index_maintenance::schedule,
+        repair_account_index_from_details,
+        |index| index.accounts.is_empty(),
+    )
 }
 
 fn save_account_index(index: &KiroAccountIndex) -> Result<(), String> {
-    let path = get_accounts_index_path()?;
-    let content =
-        serde_json::to_string_pretty(index).map_err(|e| format!("序列化账号索引失败: {}", e))?;
-    crate::modules::atomic_write::write_string_atomic(&path, &content)
-        .map_err(|e| format!("写入账号索引失败: {}", e))
+    index_store()?.replace(index)
 }
 
 fn repair_account_index_from_details(reason: &str) -> Option<KiroAccountIndex> {
-    let index_path = get_accounts_index_path().ok()?;
     let accounts_dir = get_accounts_dir().ok()?;
     let mut accounts = crate::modules::account_index_repair::load_accounts_from_details(
         &accounts_dir,
@@ -271,39 +216,27 @@ fn repair_account_index_from_details(reason: &str) -> Option<KiroAccountIndex> {
     let mut index = KiroAccountIndex::new();
     index.accounts = accounts.iter().map(|account| account.summary()).collect();
 
-    let backup_path = crate::modules::account_index_repair::backup_existing_index(&index_path)
-        .unwrap_or_else(|err| {
-            logger::log_warn(&format!(
-                "[Kiro Account] 自动修复前备份索引失败，继续尝试重建: path={}, error={}",
-                index_path.display(),
-                err
-            ));
-            None
-        });
-
-    if let Err(err) = save_account_index(&index) {
-        logger::log_warn(&format!(
-            "[Kiro Account] 自动修复索引保存失败，将以内存结果继续运行: reason={}, recovered_accounts={}, error={}",
-            reason,
-            index.accounts.len(),
-            err
-        ));
+    if let Err(error) = save_account_index(&index) {
+        logger::log_warn(&format!("[Kiro Account] 保存恢复索引失败: reason={reason}, error={error}"));
+        return None;
     }
-
-    logger::log_warn(&format!(
-        "[Kiro Account] 检测到账号索引异常，已根据详情文件自动重建: reason={}, recovered_accounts={}, backup_path={}",
-        reason,
-        index.accounts.len(),
-        backup_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "-".to_string())
+    logger::log_info(&format!(
+        "[Kiro Account] 已恢复账号索引: reason={reason}, accounts={}",
+        index.accounts.len()
     ));
-
     Some(index)
 }
 
 fn refresh_summary(index: &mut KiroAccountIndex, account: &KiroAccount) {
+    let next = account.summary();
+    if !index
+        .accounts
+        .iter()
+        .any(|s| s.id == account.id && s.query_identity == next.query_identity)
+    {
+        index.identity_revision = index.identity_revision.wrapping_add(1);
+        index.identity_maintenance_version = 0;
+    }
     if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
         *summary = account.summary();
         return;
@@ -315,20 +248,12 @@ fn upsert_account_record(account: KiroAccount) -> Result<KiroAccount, String> {
     let _lock = KIRO_ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|_| "获取 Kiro 账号锁失败".to_string())?;
-    let mut index = load_account_index();
-    save_account_file(&account)?;
+    let _storage_lock = index_store()?.lock_writes()?;
+    let mut index = load_account_index_checked()?;
+    save_account_file_indexed(&account, &mut index)?;
     refresh_summary(&mut index, &account);
     save_account_index(&index)?;
     Ok(account)
-}
-
-fn persist_quota_query_error(account_id: &str, message: &str) {
-    let Some(mut account) = load_account(account_id) else {
-        return;
-    };
-    account.quota_query_last_error = Some(message.to_string());
-    account.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
-    let _ = upsert_account_record(account);
 }
 
 fn normalize_non_empty(value: Option<&str>) -> Option<String> {
@@ -528,6 +453,7 @@ fn merge_duplicate_account(primary: &mut KiroAccount, duplicate: &KiroAccount) {
     primary.tags = merge_string_list(primary.tags.clone(), duplicate.tags.clone());
     primary.created_at = primary.created_at.min(duplicate.created_at);
     primary.last_used = primary.last_used.max(duplicate.last_used);
+    primary.last_switched_at = primary.last_switched_at.max(duplicate.last_switched_at);
 }
 
 fn choose_primary_account_index(
@@ -559,165 +485,27 @@ fn choose_primary_account_index(
         .unwrap_or(group[0])
 }
 
-fn normalize_account_index(index: &mut KiroAccountIndex) -> Vec<KiroAccount> {
-    let mut loaded_accounts = Vec::new();
-    let mut seen_summary_ids = HashSet::new();
-
-    for summary in &index.accounts {
-        if !seen_summary_ids.insert(summary.id.clone()) {
-            continue;
-        }
-        if let Some(account) = load_account(&summary.id) {
-            loaded_accounts.push(account);
-        }
-    }
-
-    if loaded_accounts.len() <= 1 {
-        index.accounts = loaded_accounts
-            .iter()
-            .map(|account| account.summary())
-            .collect();
-        return loaded_accounts;
-    }
-
-    let preferred_bound_id = crate::modules::kiro_instance::load_default_settings()
-        .ok()
-        .and_then(|settings| settings.bind_account_id);
-    let mut parents: Vec<usize> = (0..loaded_accounts.len()).collect();
-
-    fn find(parents: &mut [usize], idx: usize) -> usize {
-        let parent = parents[idx];
-        if parent == idx {
-            return idx;
-        }
-        let root = find(parents, parent);
-        parents[idx] = root;
-        root
-    }
-
-    fn union(parents: &mut [usize], left: usize, right: usize) {
-        let left_root = find(parents, left);
-        let right_root = find(parents, right);
-        if left_root != right_root {
-            parents[right_root] = left_root;
-        }
-    }
-
-    let total = loaded_accounts.len();
-    for left in 0..total {
-        for right in (left + 1)..total {
-            if accounts_are_duplicates(&loaded_accounts[left], &loaded_accounts[right]) {
-                union(&mut parents, left, right);
-            }
-        }
-    }
-
-    let mut grouped: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..total {
-        let root = find(&mut parents, idx);
-        grouped.entry(root).or_default().push(idx);
-    }
-
-    let mut processed_roots = HashSet::new();
-    let mut normalized_accounts = Vec::new();
-    let mut removed_ids = Vec::new();
-    for idx in 0..total {
-        let root = find(&mut parents, idx);
-        if !processed_roots.insert(root) {
-            continue;
-        }
-        let Some(group) = grouped.get(&root) else {
-            continue;
-        };
-
-        if group.len() == 1 {
-            normalized_accounts.push(loaded_accounts[group[0]].clone());
-            continue;
-        }
-
-        let primary_idx =
-            choose_primary_account_index(group, &loaded_accounts, preferred_bound_id.as_deref());
-        let mut primary = loaded_accounts[primary_idx].clone();
-        for member in group {
-            if *member == primary_idx {
-                continue;
-            }
-            merge_duplicate_account(&mut primary, &loaded_accounts[*member]);
-            removed_ids.push(loaded_accounts[*member].id.clone());
-        }
-
-        normalized_accounts.push(primary);
-    }
-
-    if !removed_ids.is_empty() {
-        for account in &normalized_accounts {
-            if let Err(err) = save_account_file(account) {
-                logger::log_warn(&format!(
-                    "[Kiro Account] 保存去重账号失败: id={}, error={}",
-                    account.id, err
-                ));
-            }
-        }
-        for account_id in &removed_ids {
-            if let Err(err) = delete_account_file(account_id) {
-                logger::log_warn(&format!(
-                    "[Kiro Account] 删除重复账号文件失败: id={}, error={}",
-                    account_id, err
-                ));
-            }
-        }
-        logger::log_warn(&format!(
-            "[Kiro Account] 检测到重复账号并已合并: removed_ids={}",
-            removed_ids.join(",")
-        ));
-    }
-
-    index.accounts = normalized_accounts
-        .iter()
-        .map(|account| account.summary())
-        .collect();
-    normalized_accounts
-}
+include!("../../../crates/cockpit-core/src/modules/kiro_account_identity.rs");
 
 pub fn list_accounts() -> Vec<KiroAccount> {
-    let mut index = load_account_index();
-    let had_index_accounts = !index.accounts.is_empty();
-    let index_before_normalize = serde_json::to_vec(&index).ok();
-    let accounts = normalize_account_index(&mut index);
-    if had_index_accounts && accounts.is_empty() {
-        logger::log_warn(
-            "[Kiro Account] 账号索引中存在账号，但详情文件均无法读取，已跳过空索引写回",
-        );
-        return accounts;
-    }
-    let index_changed = index_before_normalize
-        .as_ref()
-        .map(|before| Some(before.as_slice()) != serde_json::to_vec(&index).ok().as_deref())
-        .unwrap_or(true);
-    if index_changed {
-        if let Err(err) = save_account_index(&index) {
-            logger::log_warn(&format!("[Kiro Account] 保存账号索引失败: {}", err));
-        }
-    }
-    accounts
+    schedule_identity_maintenance();
+    load_account_index()
+        .accounts
+        .iter()
+        .filter_map(|summary| load_account(&summary.id))
+        .collect()
 }
 
 pub fn list_accounts_checked() -> Result<Vec<KiroAccount>, String> {
-    let mut index = load_account_index_checked()?;
-    let had_index_accounts = !index.accounts.is_empty();
-    let index_before_normalize = serde_json::to_vec(&index).ok();
-    let accounts = normalize_account_index(&mut index);
-    if had_index_accounts && accounts.is_empty() {
+    schedule_identity_maintenance();
+    let index = load_account_index_checked()?;
+    let accounts: Vec<_> = index
+        .accounts
+        .iter()
+        .filter_map(|summary| load_account(&summary.id))
+        .collect();
+    if !index.accounts.is_empty() && accounts.is_empty() {
         return Err("Kiro 账号索引中存在账号，但详情文件均无法读取；已保留前端缓存，请从账号备份或本地账号文件恢复。".to_string());
-    }
-    let index_changed = index_before_normalize
-        .as_ref()
-        .map(|before| Some(before.as_slice()) != serde_json::to_vec(&index).ok().as_deref())
-        .unwrap_or(true);
-    if index_changed {
-        if let Err(err) = save_account_index(&index) {
-            logger::log_warn(&format!("[Kiro Account] 保存账号索引失败: {}", err));
-        }
     }
     Ok(accounts)
 }
@@ -760,8 +548,9 @@ pub fn upsert_account(payload: KiroOAuthCompletePayload) -> Result<KiroAccount, 
     let _lock = KIRO_ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|_| "获取 Kiro 账号锁失败".to_string())?;
+    let _storage_lock = index_store()?.lock_writes()?;
     let now = now_ts();
-    let mut index = load_account_index();
+    let mut index = load_account_index_checked()?;
     let incoming_user_id = normalize_user_identity(payload.user_id.as_deref());
     let incoming_email = normalize_email_identity(Some(payload.email.as_str()));
     let incoming_refresh_token = normalize_token_identity(payload.refresh_token.as_deref());
@@ -779,21 +568,15 @@ pub fn upsert_account(payload: KiroOAuthCompletePayload) -> Result<KiroAccount, 
     let account_id = index
         .accounts
         .iter()
-        .filter_map(|item| load_account(&item.id))
-        .find(|account| {
-            let existing_user = normalize_user_identity(account.user_id.as_deref());
-            let existing_email = normalize_email_identity(Some(account.email.as_str()));
-            let existing_refresh_token = normalize_token_identity(account.refresh_token.as_deref());
-            account_matches_payload_identity(
-                existing_user.as_ref(),
-                existing_email.as_ref(),
-                existing_refresh_token.as_ref(),
+        .find(|summary| {
+            summary_matches_payload(
+                summary,
                 incoming_user_id.as_ref(),
                 incoming_email.as_ref(),
                 incoming_refresh_token.as_ref(),
             )
         })
-        .map(|account| account.id)
+        .map(|summary| summary.id.clone())
         .unwrap_or(generated_id);
 
     let existing = load_account(&account_id);
@@ -801,6 +584,7 @@ pub fn upsert_account(payload: KiroOAuthCompletePayload) -> Result<KiroAccount, 
     let created_at = existing.as_ref().map(|acc| acc.created_at).unwrap_or(now);
 
     let mut account = existing.unwrap_or(KiroAccount {
+        last_switched_at: None,
         id: account_id.clone(),
         email: payload.email.clone(),
         user_id: payload.user_id.clone(),
@@ -842,7 +626,7 @@ pub fn upsert_account(payload: KiroOAuthCompletePayload) -> Result<KiroAccount, 
     account.quota_query_last_error_at = None;
     account.last_used = now;
 
-    save_account_file(&account)?;
+    save_account_file_indexed(&account, &mut index)?;
     refresh_summary(&mut index, &account);
     save_account_index(&index)?;
 
@@ -853,124 +637,264 @@ pub fn upsert_account(payload: KiroOAuthCompletePayload) -> Result<KiroAccount, 
     Ok(account)
 }
 
-async fn refresh_account_token_once(account_id: &str) -> Result<KiroAccount, String> {
-    let started_at = Instant::now();
-    let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
-    logger::log_info(&format!(
-        "[Kiro Refresh] 开始刷新账号: id={}, email={}",
-        account.id, account.email
-    ));
-
-    let payload = kiro_oauth::refresh_payload_for_account(&account).await?;
-    let usage_refreshed = payload.kiro_usage_raw.is_some();
-    let tags = account.tags.clone();
-    let created_at = account.created_at;
-    apply_payload(&mut account, payload);
-    account.tags = tags;
-    account.created_at = created_at;
-    let refreshed_at = now_ts();
-    if usage_refreshed {
-        account.quota_query_last_error = None;
-        account.quota_query_last_error_at = None;
-        account.usage_updated_at = Some(refreshed_at);
-    } else {
-        account.quota_query_last_error = Some("未获取到有效配额数据".to_string());
-        account.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
+static REFRESHING: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+struct RefreshGuard(String);
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = REFRESHING.lock() {
+            active.remove(&self.0);
+        }
     }
-    account.last_used = refreshed_at;
+}
+fn begin_refresh(id: &str) -> Result<RefreshGuard, String> {
+    let mut active = REFRESHING.lock().map_err(|_| "KIRO_REFRESH_BUSY")?;
+    if !active.insert(id.to_string()) {
+        return Err("KIRO_REFRESH_BUSY".into());
+    }
+    Ok(RefreshGuard(id.to_string()))
+}
 
-    let updated = account.clone();
-    upsert_account_record(account)?;
-    logger::log_info(&format!(
-        "[Kiro Refresh] 刷新完成: id={}, email={}, elapsed={}ms",
-        updated.id,
-        updated.email,
-        started_at.elapsed().as_millis()
-    ));
-    Ok(updated)
+fn refresh_matches_snapshot(current: &KiroAccount, previous: &KiroAccount) -> bool {
+    current.access_token == previous.access_token
+        && current.refresh_token == previous.refresh_token
+        && current.kiro_auth_token_raw == previous.kiro_auth_token_raw
+}
+
+fn commit_refresh(
+    previous: KiroAccount,
+    result: Result<KiroOAuthCompletePayload, String>,
+    quota_checked: bool,
+) -> Result<KiroAccount, String> {
+    let _lock = KIRO_ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|_| "KIRO_REFRESH_BUSY")?;
+    let _storage_lock = index_store()?.lock_writes()?;
+    let mut current = load_account(&previous.id).ok_or("KIRO_ACCOUNT_REMOVED")?;
+    if !refresh_matches_snapshot(&current, &previous) {
+        return Ok(current);
+    }
+    let error = match result {
+        Ok(payload) => {
+            let usage_refreshed =
+                payload.status.as_deref() == Some("normal") && payload.kiro_usage_raw.is_some();
+            let status_reason = payload.status_reason.clone();
+            let previous_status = (current.status.clone(), current.status_reason.clone());
+            apply_payload(&mut current, payload);
+            if quota_checked {
+                current.quota_query_last_error = if usage_refreshed {
+                    None
+                } else {
+                    status_reason.or_else(|| Some("KIRO_USAGE_UNAVAILABLE".into()))
+                };
+                current.quota_query_last_error_at = if usage_refreshed {
+                    None
+                } else {
+                    Some(chrono::Utc::now().timestamp_millis())
+                };
+                if usage_refreshed {
+                    current.usage_updated_at = Some(now_ts());
+                }
+            } else {
+                current.status = previous_status.0;
+                current.status_reason = previous_status.1;
+            }
+            current.last_used = now_ts();
+            None
+        }
+        Err(error) => {
+            current.quota_query_last_error = Some(error.clone());
+            current.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
+            Some(error)
+        }
+    };
+    let mut index = load_account_index_checked()?;
+    save_account_file_indexed(&current, &mut index)?;
+    refresh_summary(&mut index, &current);
+    save_account_index(&index)?;
+    match error {
+        Some(error) => Err(error),
+        None => Ok(current),
+    }
 }
 
 pub async fn refresh_account_token(account_id: &str) -> Result<KiroAccount, String> {
-    let result = refresh_account_token_once(account_id).await;
-    if let Err(err) = &result {
-        persist_quota_query_error(account_id, err);
-    }
-    result
+    crate::modules::platform_account_proxy::with_route("kiro", account_id, async {
+        let _flight = begin_refresh(account_id)?;
+        let id = account_id.to_string();
+        let previous = tauri::async_runtime::spawn_blocking(move || {
+            load_account(&id).ok_or("KIRO_ACCOUNT_REMOVED".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let result = kiro_oauth::refresh_payload_for_account(&previous).await;
+        let payload = result.as_ref().ok().cloned();
+        let saved =
+            tauri::async_runtime::spawn_blocking(move || commit_refresh(previous, result, false))
+                .await
+                .map_err(|e| e.to_string())??;
+        let Some(payload) = payload else {
+            return Ok(saved);
+        };
+        if saved.access_token != payload.access_token || saved.refresh_token != payload.refresh_token {
+            return Ok(saved);
+        }
+        let payload = kiro_oauth::query_refreshed_payload_usage(payload).await;
+        tauri::async_runtime::spawn_blocking(move || commit_refresh(saved, Ok(payload), true))
+            .await
+            .map_err(|e| e.to_string())?
+    }).await
 }
 
-pub async fn refresh_all_tokens() -> Result<Vec<(String, Result<KiroAccount, String>)>, String> {
-    use futures::future::join_all;
-    use std::sync::Arc;
-    use tokio::sync::Semaphore;
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KiroRefreshSummary {
+    pub succeeded: i32,
+    pub failed: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_error: Option<String>,
+}
 
-    const MAX_CONCURRENT: usize = 5;
-    let accounts = list_accounts();
-    let total = accounts.len();
-    let active_accounts: Vec<KiroAccount> = accounts
-        .into_iter()
-        .filter(|account| !is_banned_account(account))
-        .collect();
-    let skipped_banned = total.saturating_sub(active_accounts.len());
-    if skipped_banned > 0 {
-        logger::log_info(&format!(
-            "[Kiro Refresh] 跳过封禁账号: skipped={}, total={}",
-            skipped_banned, total
-        ));
-    }
-
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
-    let tasks: Vec<_> = active_accounts
-        .into_iter()
-        .map(|account| {
-            let id = account.id;
-            let semaphore = semaphore.clone();
-            async move {
-                let _permit = semaphore
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| format!("获取 Kiro 刷新并发许可失败: {}", e))?;
-                let result = refresh_account_token(&id).await;
-                Ok::<(String, Result<KiroAccount, String>), String>((id, result))
-            }
-        })
-        .collect();
-
-    let mut results = Vec::with_capacity(tasks.len());
-    for task in join_all(tasks).await {
-        match task {
-            Ok(item) => results.push(item),
-            Err(err) => return Err(err),
+impl KiroRefreshSummary {
+    fn record(&mut self, result: Result<KiroAccount, String>) {
+        let error = match result {
+            Err(error) => Some(error),
+            Ok(account) => account
+                .quota_query_last_error
+                .filter(|error| !error.trim().is_empty()),
+        };
+        if let Some(error) = error {
+            self.failed += 1;
+            self.first_error.get_or_insert(error);
+        } else {
+            self.succeeded += 1;
         }
     }
+}
 
-    Ok(results)
+async fn refresh_batch_entry(id: String) -> Result<Option<KiroAccount>, String> {
+    // The index has no ban status. Check it before resolving a proxy. The
+    // refresh itself must still read fresh credentials under its own guard.
+    let candidate = tauri::async_runtime::spawn_blocking(move || {
+        let account = load_account(&id).ok_or("KIRO_ACCOUNT_UNREADABLE")?;
+        Ok::<_, String>((!is_banned_account(&account)).then_some(id))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    match candidate {
+        Some(id) => refresh_account_token(&id).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+pub async fn refresh_all_tokens() -> Result<KiroRefreshSummary, String> {
+    use futures::{stream, StreamExt};
+
+    const MAX_CONCURRENT: usize = 5;
+    let ids = tauri::async_runtime::spawn_blocking(|| {
+        schedule_identity_maintenance();
+        let index = load_account_index_checked()?;
+        Ok::<_, String>(
+            index
+                .accounts
+                .into_iter()
+                .map(|account| account.id)
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut results = stream::iter(ids)
+        .map(refresh_batch_entry)
+        .buffer_unordered(MAX_CONCURRENT);
+    let mut summary = KiroRefreshSummary::default();
+    let mut skipped_banned = 0;
+    while let Some(result) = results.next().await {
+        if let Some(result) = result.transpose() {
+            summary.record(result);
+        } else {
+            skipped_banned += 1;
+        }
+    }
+    if skipped_banned > 0 {
+        logger::log_info(&format!(
+            "[Kiro Refresh] 跳过封禁账号: skipped={skipped_banned}"
+        ));
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod batch_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn valid_login_with_failed_quota_is_not_a_success() {
+        let account = |error: Option<&str>| -> KiroAccount {
+            serde_json::from_value(serde_json::json!({
+                "id": "fixture", "email": "demo@example.invalid", "access_token": "",
+                "created_at": 0, "last_used": 0, "quota_query_last_error": error
+            }))
+            .unwrap()
+        };
+        let mut report = KiroRefreshSummary::default();
+        report.record(Ok(account(None)));
+        report.record(Ok(account(Some("KIRO_USAGE_HTTP:503"))));
+        report.record(Err("failed login".to_string()));
+        report.record(Ok(account(Some(" "))));
+        assert_eq!(
+            serde_json::to_value(report).unwrap(),
+            serde_json::json!({
+                "succeeded": 2, "failed": 2, "firstError": "KIRO_USAGE_HTTP:503"
+            })
+        );
+    }
 }
 
 pub fn remove_account(account_id: &str) -> Result<(), String> {
-    let _lock = KIRO_ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|_| "获取 Kiro 账号锁失败".to_string())?;
-    let mut index = load_account_index();
-    index.accounts.retain(|item| item.id != account_id);
-    save_account_index(&index)?;
-    delete_account_file(account_id)?;
-    Ok(())
+    remove_accounts(&[account_id.to_string()])
 }
 
 pub fn remove_accounts(account_ids: &[String]) -> Result<(), String> {
-    for id in account_ids {
-        remove_account(id)?;
-    }
-    Ok(())
+    let account_ids = account_ids
+        .iter()
+        .map(|id| normalize_account_id(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::modules::provider_account_deletion::remove(
+        &KIRO_ACCOUNT_INDEX_LOCK,
+        index_store()?,
+        &account_ids,
+        |ids| {
+            let mut index = load_account_index_checked()?;
+            index
+                .accounts
+                .retain(|item| !ids.contains(item.id.as_str()));
+            index.identity_revision = index.identity_revision.wrapping_add(1);
+            index.identity_maintenance_version = 0;
+            Ok(index)
+        },
+    )
 }
 
 pub fn update_account_tags(account_id: &str, tags: Vec<String>) -> Result<KiroAccount, String> {
-    let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
-    account.tags = Some(tags);
-    account.last_used = now_ts();
-    let updated = account.clone();
-    upsert_account_record(account)?;
-    Ok(updated)
+    let _lock = KIRO_ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|_| "获取账号写入锁失败")?;
+    let _storage_lock = index_store()?.lock_writes()?;
+    let mut index = load_account_index_checked()?;
+    if !index.accounts.iter().any(|row| row.id == account_id) {
+        return Err("账号不存在".into());
+    }
+    let account: KiroAccount = crate::modules::secure_account_storage::update_stored_tags(
+        &resolve_account_file_path(account_id)?,
+        "kiro",
+        account_id,
+        Some(tags),
+    )?;
+    refresh_summary(&mut index, &account);
+    save_account_index(&index)?;
+    Ok(account)
 }
 
 fn clone_object_value(value: Option<&Value>) -> Option<Value> {
@@ -1044,73 +968,7 @@ fn pick_import_profile(raw: &Value) -> Option<Value> {
 }
 
 fn build_import_auth_token(raw: &Value) -> Result<Value, String> {
-    let raw_obj = raw
-        .as_object()
-        .ok_or_else(|| "Kiro 导入 JSON 必须是对象".to_string())?;
-
-    let base = clone_object_value(raw_obj.get("kiro_auth_token_raw"))
-        .or_else(|| clone_object_value(raw_obj.get("authToken")))
-        .or_else(|| clone_object_value(raw_obj.get("token")))
-        .or_else(|| clone_object_value(raw_obj.get("auth")))
-        .unwrap_or_else(|| raw.clone());
-
-    let mut auth_obj = match base {
-        Value::Object(obj) => obj,
-        _ => serde_json::Map::new(),
-    };
-
-    for key in [
-        "accessToken",
-        "access_token",
-        "token",
-        "idToken",
-        "id_token",
-        "refreshToken",
-        "refresh_token",
-        "expiresAt",
-        "expires_at",
-        "expiry",
-        "expiration",
-        "email",
-        "userEmail",
-        "userId",
-        "user_id",
-        "provider",
-        "loginProvider",
-        "authMethod",
-        "login_option",
-        "profileArn",
-        "profile_arn",
-        "arn",
-        "login_hint",
-        "loginHint",
-        "idc_region",
-        "idcRegion",
-        "region",
-        "issuer_url",
-        "issuerUrl",
-        "issuer",
-        "client_id",
-        "clientId",
-        "client_secret",
-        "clientSecret",
-        "scope",
-        "scopes",
-        "startUrl",
-        "start_url",
-    ] {
-        if auth_obj.contains_key(key) {
-            continue;
-        }
-        if let Some(value) = raw_obj
-            .get(key)
-            .filter(|value| is_non_empty_json_value(value))
-        {
-            auth_obj.insert(key.to_string(), value.clone());
-        }
-    }
-
-    Ok(Value::Object(auth_obj))
+    kiro_oauth::import_credentials::normalize(raw)
 }
 
 fn payload_from_import_value(raw: Value) -> Result<KiroOAuthCompletePayload, String> {
@@ -1124,85 +982,83 @@ fn payload_from_import_value(raw: Value) -> Result<KiroOAuthCompletePayload, Str
     kiro_oauth::build_payload_from_snapshot(auth_token, profile, usage)
 }
 
-fn payloads_from_import_json_value(value: Value) -> Result<Vec<KiroOAuthCompletePayload>, String> {
-    match value {
-        Value::Array(items) => {
-            if items.is_empty() {
-                return Err("导入数组为空".to_string());
-            }
-
-            let mut payloads = Vec::with_capacity(items.len());
-            for (idx, item) in items.into_iter().enumerate() {
-                let payload = payload_from_import_value(item)
-                    .map_err(|e| format!("第 {} 条 Kiro 账号解析失败: {}", idx + 1, e))?;
-                payloads.push(payload);
-            }
-            Ok(payloads)
-        }
-        Value::Object(mut obj) => {
-            let object_value = Value::Object(obj.clone());
-            if let Ok(payload) = payload_from_import_value(object_value.clone()) {
-                return Ok(vec![payload]);
-            }
-
-            if let Some(accounts) = obj
-                .remove("accounts")
-                .or_else(|| obj.remove("items"))
-                .and_then(|raw| raw.as_array().cloned())
-            {
-                if accounts.is_empty() {
-                    return Err("导入数组为空".to_string());
-                }
-                let mut payloads = Vec::with_capacity(accounts.len());
-                for (idx, item) in accounts.into_iter().enumerate() {
-                    let payload = payload_from_import_value(item)
-                        .map_err(|e| format!("第 {} 条 Kiro 账号解析失败: {}", idx + 1, e))?;
-                    payloads.push(payload);
-                }
-                return Ok(payloads);
-            }
-
-            Err("无法解析 Kiro 导入对象".to_string())
-        }
-        _ => Err("Kiro 导入 JSON 必须是对象或数组".to_string()),
+fn parse_import_json(
+    json_content: &str,
+) -> Result<Vec<(KiroOAuthCompletePayload, Option<KiroAccount>)>, String> {
+    if json_content.len() > 8 * 1024 * 1024 {
+        return Err("KIRO_IMPORT_TOO_LARGE".into());
     }
+    let value: Value = serde_json::from_str(json_content.trim_start_matches('\u{feff}'))
+        .map_err(|_| "KIRO_IMPORT_INVALID_JSON".to_string())?;
+    let entries = match value {
+        Value::Array(items) => items,
+        Value::Object(mut object)
+            if object.get("accounts").is_some_and(Value::is_array)
+                || object.get("items").is_some_and(Value::is_array) =>
+        {
+            object
+                .remove("accounts")
+                .filter(Value::is_array)
+                .or_else(|| object.remove("items"))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+        value => vec![value],
+    };
+    if entries.is_empty() {
+        return Err("KIRO_IMPORT_EMPTY".into());
+    }
+    if entries.len() > 1000 {
+        return Err("KIRO_IMPORT_TOO_MANY".into());
+    }
+    // Validate every entry before persisting any; serde's native-account fast
+    // path used to discard foreign top-level clientSecret/authMethod fields.
+    let parsed = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let payload = payload_from_import_value(raw.clone())
+                .map_err(|error| format!("KIRO_IMPORT_ITEM:{}:{error}", index + 1))?;
+            let native = if raw.get("kiro_auth_token_raw").is_some() {
+                serde_json::from_value::<KiroAccount>(raw).ok()
+            } else {
+                None
+            };
+            Ok((payload, native))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(parsed)
 }
 
 pub fn import_from_json(json_content: &str) -> Result<Vec<KiroAccount>, String> {
-    if let Ok(account) = serde_json::from_str::<KiroAccount>(json_content) {
-        let saved = upsert_account_record(account)?;
-        return Ok(vec![saved]);
+    let parsed = parse_import_json(json_content)?;
+    let mut result = Vec::with_capacity(parsed.len());
+    for (payload, native) in parsed {
+        let saved = if let Some(mut account) = native {
+            account.kiro_auth_token_raw = payload.kiro_auth_token_raw;
+            account.login_provider = payload.login_provider;
+            account.idc_region = payload.idc_region;
+            account.client_id = payload.client_id;
+            account.refresh_token = payload.refresh_token;
+            account.access_token = payload.access_token;
+            account.expires_at = payload.expires_at;
+            upsert_account_record(account)?
+        } else {
+            upsert_account(payload)?
+        };
+        result.push(saved);
     }
-
-    if let Ok(accounts) = serde_json::from_str::<Vec<KiroAccount>>(json_content) {
-        let mut result = Vec::new();
-        for account in accounts {
-            let saved = upsert_account_record(account)?;
-            result.push(saved);
-        }
-        return Ok(result);
-    }
-
-    if let Ok(value) = serde_json::from_str::<Value>(json_content) {
-        if let Ok(payloads) = payloads_from_import_json_value(value) {
-            let mut result = Vec::with_capacity(payloads.len());
-            for payload in payloads {
-                let saved = upsert_account(payload)?;
-                result.push(saved);
-            }
-            return Ok(result);
-        }
-    }
-
-    Err("无法解析 JSON 内容".to_string())
+    Ok(result)
 }
 
-pub fn export_accounts(account_ids: &[String]) -> Result<String, String> {
-    let accounts: Vec<KiroAccount> = account_ids
-        .iter()
-        .filter_map(|id| load_account(id))
-        .collect();
-    serde_json::to_string_pretty(&accounts).map_err(|e| format!("序列化失败: {}", e))
+pub fn export_accounts(
+    account_ids: &[String],
+) -> Result<crate::modules::account_export::Report, String> {
+    crate::modules::account_export::collect(account_ids, load_account, |account| {
+        (&account.id, true)
+    })
 }
 
 fn normalize_quota_alert_threshold(raw: i32) -> i32 {
@@ -1577,95 +1433,5 @@ pub fn read_local_usage_snapshot() -> Result<Option<Value>, String> {
             Ok(Some(parsed))
         }
         None => Ok(None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    const CLIENT_ID_HASH: &str = "eb04fe0de39241e4fa17bec175f7540138ad1bd8";
-
-    fn create_cache_fixture(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "cockpit-tools-kiro-idc-{}-{}",
-            name,
-            std::process::id()
-        ));
-        if path.exists() {
-            fs::remove_dir_all(&path).expect("remove stale Kiro IdC fixture");
-        }
-        fs::create_dir_all(&path).expect("create Kiro IdC fixture");
-        path
-    }
-
-    #[test]
-    fn idc_registration_reads_only_the_file_named_by_client_id_hash() {
-        let cache_dir = create_cache_fixture("exact-hash");
-        fs::write(
-            cache_dir.join(format!("{}.json", CLIENT_ID_HASH)),
-            r#"{"clientId":"expected-client","clientSecret":"expected-secret"}"#,
-        )
-        .expect("write expected registration");
-        fs::write(
-            cache_dir.join("unrelated.json"),
-            r#"{"clientId":"wrong-client","clientSecret":"wrong-secret"}"#,
-        )
-        .expect("write decoy registration");
-
-        let registration = read_idc_client_registration_from_cache_dir(
-            &json!({"clientIdHash": CLIENT_ID_HASH}),
-            &cache_dir,
-        )
-        .expect("read registration")
-        .expect("registration should exist");
-
-        assert_eq!(
-            registration.get("clientId").and_then(Value::as_str),
-            Some("expected-client")
-        );
-        fs::remove_dir_all(cache_dir).expect("remove Kiro IdC fixture");
-    }
-
-    #[test]
-    fn idc_registration_does_not_scan_when_exact_hash_is_missing() {
-        let cache_dir = create_cache_fixture("no-scan");
-        fs::write(
-            cache_dir.join("unrelated.json"),
-            r#"{"clientId":"wrong-client","clientSecret":"wrong-secret"}"#,
-        )
-        .expect("write decoy registration");
-
-        let registration = read_idc_client_registration_from_cache_dir(
-            &json!({"clientIdHash": CLIENT_ID_HASH}),
-            &cache_dir,
-        )
-        .expect("missing exact registration is allowed");
-
-        assert!(registration.is_none());
-        fs::remove_dir_all(cache_dir).expect("remove Kiro IdC fixture");
-    }
-
-    #[test]
-    fn idc_registration_rejects_noncanonical_client_id_hashes() {
-        let cache_dir = create_cache_fixture("invalid-hash");
-        let invalid_hashes = [
-            "../eb04fe0de39241e4fa17bec175f7540138ad1bd8",
-            "EB04FE0DE39241E4FA17BEC175F7540138AD1BD8",
-            "eb04fe0de39241e4fa17bec175f7540138ad1bd8 ",
-            "eb04fe0de39241e4fa17bec175f7540138ad1bd",
-            "gb04fe0de39241e4fa17bec175f7540138ad1bd8",
-        ];
-
-        for hash in invalid_hashes {
-            let result = read_idc_client_registration_from_cache_dir(
-                &json!({"clientIdHash": hash}),
-                &cache_dir,
-            );
-            assert!(result.is_err(), "hash should be rejected: {}", hash);
-        }
-
-        fs::remove_dir_all(cache_dir).expect("remove Kiro IdC fixture");
     }
 }

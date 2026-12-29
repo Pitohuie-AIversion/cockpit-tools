@@ -4,11 +4,30 @@
 
 ## 固定的上游源码
 
+### 2026-11-01 原生订阅执行
+
+结构化 Clash/Mihomo 订阅现在直接交给独立的 **Mihomo 1.19.33** 解析和执行，不再由 Rust 展开 provider、翻译协议参数、运行替代正则或重写 `override-expr`。六个平台的安装清单固定到官方 v1.19.33 的文件、大小和 SHA-256；没有改变内核分发审批状态，也没有把测试二进制加入应用包。
+
+对照来源：Clash Verge Rev 的 [`config/prfitem.rs`](https://github.com/clash-verge-rev/clash-verge-rev/blob/main/src-tauri/src/config/prfitem.rs)、`utils/network.rs`、`enhance/script.rs`、`scripts/prebuild.mjs`；Mihomo 的 [`provider/parser.go`](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/adapter/provider/parser.go)、`provider.go`、`override.go`、`override_expr.go`、`component/age` 和 `hub/executor`。Clash Verge 的 JavaScript 增强脚本是额外的本地 profile，不是订阅 YAML 中由 Mihomo 执行的字段；宿主不会把订阅中的任意字符串当作 JavaScript 启动。
+
+- `http`、`file`、`inline` 节点集合，AGE 密钥、转换表达式、完整内核正则、具名下载代理、声明请求头、原生健康检查及集合刷新周期均保留给内核处理。节点与策略组列表读取内核控制 API 的解析结果。
+- 对齐 Clash Verge 默认配置整理：顶层键名归一、历史 script 模式、Hysteria ALPN 与失效组引用清理；YAML 锚点合并和 Base64 包装的结构化配置同样走原生路径。
+- 主订阅支持 HTTP(S)、URL 鉴权和跨站跳转，跳转上限与 Clash Verge 的网络客户端一致为 10。订阅和资源请求不附带 Cockpit 账号 Token。
+- 导入节点目录及固定节点/分组只加载所需集合；未参与该连接的路由规则集合不会阻断节点使用。DNS 等保留配置引用的规则集合仍需加载；选择“订阅规则”时保留完整路由与规则集合。
+- 用户可以绑定节点、分组或“订阅规则”。订阅规则保留原配置的运行模式、DNS、hosts、规则与规则集合；GLOBAL 也可选择。手选组按内核实际默认成员回显，已保存的全部分组选择会在编辑和重启时恢复。
+- 宿主只管理接入边界：本地监听端口、鉴权和控制器独立分配；不会占用订阅指定的系统端口、安装 TUN、修改 iptables 或通过 NTP 改写系统时间。Codex 请求经专属本地入口进入原生代理和路由逻辑。
+- 本地文件通过明确选择的资源目录提供。目录内容复制到独立运行目录，读取与快照处理在阻塞工作线程完成；原目录不被内核写入。导入入口和已有资源的“资源目录”操作都支持设置目录，已有资源重建失败保留原版本。纯预览不访问目录或网络。
+- 配置和资源缓存以内容摘要寻址，分别加密保存在宿主拥有的 `codex-proxy-assets` 中；账号绑定只携带不可变引用与选择，不嵌入整份配置或大文件。运行时在独立目录解密使用。资源快照不会因来源删除而立即删除，以保留已有绑定的可恢复性；HTTP 集合仍按其原生配置更新，缓存只用于恢复启动，不代表离线时获得了最新订阅。
+- 资源目录最多 512 个条目、合计 128 MiB；控制 API 响应有大小边界。导入沿用可取消事务与整体超时，失败不会覆盖旧来源。进程沿用 Windows 隐藏窗口及生命周期管理，取消导入会关闭内核和未完成的网络连接。
+- 旧目录仍可快速读取；解析版本变化在现有后台刷新任务中处理，成功后提交版本，失败保留旧数据并退避。自建策略保留原生 profile 的独立 DNS/集合命名空间，通过受管的鉴权本地入口组合，停止策略时同时回收其子内核。
+
+验收按相同内核版本、同一订阅及其所需的资源和密钥进行；不会把远端服务可用性、操作系统权限或缺失的外部文件冒充为格式兼容结果。开发测试只使用合成订阅、临时资源和本地服务，不操作 Clash Verge GUI。
+
 两个仓库独立放在本项目同级目录，均以浅克隆检出标签；不会进入本项目 Git 提交，也不作为运行时源码依赖。
 
 | 项目 | 本地目录（相对本项目根目录） | 标签 / commit | 用途 |
 | --- | --- | --- | --- |
-| [Mihomo](https://github.com/MetaCubeX/mihomo/tree/v1.19.31) | `../mihomo` | `v1.19.31` / `ab405bad5beeeac8b003bb01f60f134f6df54471` | 当前采用的运行内核；参考分组、健康检查、故障转移与控制 API 的实际行为 |
+| [Mihomo](https://github.com/MetaCubeX/mihomo/tree/v1.19.31) | `../mihomo` | `v1.19.31` / `ab405bad5beeeac8b003bb01f60f134f6df54471` | 历史参考检出；当前执行与验收使用固定的 v1.19.33 官方内核 |
 | [sing-box](https://github.com/SagerNet/sing-box/tree/v1.14.1) | `../sing-box` | `v1.14.1` / `1ac1a339cb1223e9c70eae14c44411c75033c02d` | 仅参考自动测速的空闲策略、切换容差和已有连接处理；当前运行内核仍为 Mihomo |
 
 阅读入口（路径相对对应的上游仓库根目录）：
@@ -47,7 +66,7 @@
 - 当前账号卡片的代理快捷入口打开 `CodexAccountProxyPreview`，弹框里又有选择、检测和绑定，与 `CodexEgressProxyPage` 形成两套完整操作入口。资源页的“选择账号”只把草稿赋给此前选中的账号；用户随后切换账号会清空草稿。资源页“批量绑定”则预选所有将发生变化的账号。
 - 当前账号概览以是否保存独立绑定显示“已绑定/未绑定”，未独立绑定但正在继承统一代理的账号仍显示“未绑定”；绿色绑定状态也不能证明出口可用。`CodexProxyRuntimeStatusPanel` 只用本地进程状态表示运行态。统一代理读取失败被吞掉时，页面可能一直显示“加载中”。
 - 当前订阅“自动更新”只更新来源，账号绑定仍持有快照，需要用户重新绑定；提示埋在资源页。现有活动日志主要覆盖 Mihomo 通道，无鉴权的直接 HTTP/SOCKS 代理不支持同一日志捕获；桌面、账号请求和 API 服务网关的状态展示也不完整。
-- 当前 OAuth 首次添加代理需单独输入地址，不能从已导入资源中选择；重新授权隐藏该选项，macOS 的受管登录窗口代理选项禁用。受管客户端启动走账号代理与 OAuth 登录网页/Token 交换走代理是两项能力，应分别实现和说明。
+- 当前 OAuth 首次添加代理需单独输入地址，不能从已导入资源中选择；重新授权默认沿用账号生效出口。macOS 14 及以上支持受管登录窗口代理。受管客户端启动走账号代理与 OAuth 登录网页/Token 交换走代理是两项能力，应分别实现和说明。
 
 ## 目标行为与分工
 
@@ -189,7 +208,7 @@
 | 策略成员身份 | `strategy_members` 记录 + `strategyMemberViews()` | 编辑时按 `(sourceId, itemId)` 精确恢复，不再按名称猜测；同名成员在弹框内被拦截；原来源被删除后继续使用已保存副本，再次编辑保存不会丢掉这些成员 |
 | 来源默认项 | `SourceDefault`、`sourceDefaultDraft()` | 只为草稿预填，点击确认前不写账号；来源刷新后默认项失效会清除并提示 |
 | 删除影响预览 | `codex_proxy_catalog_dependencies`、`CodexProxyResources.tsx` | 列出将解除绑定的账号、统一代理是否关闭、引用该来源的策略及其副本保留说明；读取成功前不能确认删除 |
-| OAuth 授权出口 | `codex_oauth.rs` 相关入口 | 重新授权默认沿用账号生效出口，并修复了带代理重新授权在 Token 交换阶段直接失败的问题；macOS 当前构建仍不提供内置授权窗口代理 |
+| OAuth 授权出口 | `codex_oauth.rs` 相关入口 | 重新授权默认沿用账号生效出口，并修复了带代理重新授权在 Token 交换阶段直接失败的问题。macOS 14 及以上支持内置授权窗口代理 |
 | 统计、日志与运行态 | `codex_proxy_activity.rs`、`CodexProxyActivityPanel`、`CodexProxyRecentRequests` | 按账号与通道查看路由、最近请求与活动连接（含上传/下载量）；日志由用户主动开启、仅内存限量保留；无鉴权的直连代理不提供同一套连接日志 |
 | 入口统一 | `CodexEgressProxyPage.tsx`、`CodexProxyResources.tsx`、顶部布局页面注册 | 代理管理与顶部布局都是独立页面；账号卡片快捷入口定位到同一页面，不再有第二套绑定弹框 |
 

@@ -7,6 +7,7 @@ struct Tool {
     id: String,
     name: String,
     args: String,
+    extra_content: Option<Value>,
     custom: bool,
     wrapped: bool,
     wire_args: String,
@@ -23,7 +24,6 @@ pub struct ResponsesStreamAdapter {
     refusal: Option<usize>,
     reasoning: Option<usize>,
     tools: BTreeMap<usize, Tool>,
-    bytes: usize,
     context: ToolContext,
 }
 impl ResponsesStreamAdapter {
@@ -42,7 +42,6 @@ impl ResponsesStreamAdapter {
             refusal: None,
             reasoning: None,
             tools: BTreeMap::new(),
-            bytes: 0,
             context,
         }
     }
@@ -50,13 +49,6 @@ impl ResponsesStreamAdapter {
         value["sequence_number"] = json!(self.sequence);
         self.sequence += 1;
         value
-    }
-    fn account(&mut self, size: usize) -> Result<(), ServiceError> {
-        self.bytes = self.bytes.saturating_add(size);
-        if self.bytes > 32 * 1024 * 1024 || self.output.len() > 4096 {
-            return Err(upstream_error("Chat stream exceeds bounded adapter state"));
-        }
-        Ok(())
     }
     fn add_text(
         &mut self,
@@ -67,7 +59,6 @@ impl ResponsesStreamAdapter {
         if text.is_empty() {
             return Ok(());
         }
-        self.account(text.len())?;
         let existing = match kind {
             "refusal" => self.refusal,
             "reasoning" => self.reasoning,
@@ -120,8 +111,7 @@ impl ResponsesStreamAdapter {
             "reasoning" => ("summary", "text", "response.reasoning_summary_text.delta"),
             _ => ("content", "text", "response.output_text.delta"),
         };
-        let current = self.output[index][list][0][key].as_str().unwrap_or("");
-        self.output[index][list][0][key] = json!(format!("{current}{text}"));
+        if let Value::String(current) = &mut self.output[index][list][0][key] { current.push_str(text); }
         let mut event = json!({"type":event_type,"output_index":index,"item_id":self.output[index]["id"],"delta":text});
         event[if kind == "reasoning" {
             "summary_index"
@@ -133,9 +123,6 @@ impl ResponsesStreamAdapter {
     }
     fn add_tool(&mut self, call: &Value, events: &mut Vec<Value>) -> Result<(), ServiceError> {
         let index = call["index"].as_u64().unwrap_or(0) as usize;
-        if index > 4096 {
-            return Err(upstream_error("Tool index exceeds bounded adapter state"));
-        }
         if !self.tools.contains_key(&index) {
             let output = self.output.len();
             self.output.push(Value::Null);
@@ -153,9 +140,11 @@ impl ResponsesStreamAdapter {
         let args = call[key][if custom { "input" } else { "arguments" }]
             .as_str()
             .unwrap_or("");
-        self.account(name.len() + args.len())?;
         let tool = self.tools.get_mut(&index).unwrap();
         tool.custom |= custom;
+        if let Some(extra_content) = call.get("extra_content") {
+            tool.extra_content = Some(extra_content.clone());
+        }
         if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
             if tool.id.is_empty() {
                 tool.id = id.to_string();
@@ -168,21 +157,17 @@ impl ResponsesStreamAdapter {
         tool.wire_args.push_str(args);
         tool.wrapped = !custom && self.context.custom(&tool.name);
         tool.custom |= tool.wrapped;
-        let decoded = if self.context.pending_name(&tool.name) {
-            // Arguments may precede the identifying name. Keep their wire bytes
-            // buffered until the request declaration decides function vs custom.
-            tool.args.clone()
-        } else if tool.wrapped {
-            super::tools::unwrap_input(&tool.wire_args, true)
-        } else {
-            tool.wire_args.clone()
-        };
-        if !decoded.starts_with(&tool.args) {
-            return Err(upstream_error(
-                "Custom tool input disagrees with its streamed prefix",
-            ));
+        if !self.context.pending_name(&tool.name) {
+            if tool.wrapped {
+                let decoded = super::tools::unwrap_input(&tool.wire_args, true);
+                if !decoded.starts_with(&tool.args) { return Err(upstream_error("Custom tool input disagrees with its streamed prefix")); }
+                tool.args = decoded;
+            } else {
+                // Ordinary arguments append in place; never recopy the complete
+                // growing call for every small upstream token delta.
+                tool.args.push_str(&tool.wire_args[previous_args..]);
+            }
         }
-        tool.args = decoded;
         let args = &tool.args[previous_args..];
         let mut raw = Vec::new();
         if !tool.added
@@ -191,6 +176,9 @@ impl ResponsesStreamAdapter {
             && !self.context.pending_name(&tool.name)
         {
             let mut item = json!({"id":format!("fc_{}",uuid::Uuid::now_v7()),"type":if tool.custom{"custom_tool_call"}else{"function_call"},"status":"in_progress","call_id":tool.id,"name":tool.name});
+            if let Some(extra_content) = &tool.extra_content {
+                item["extra_content"] = extra_content.clone();
+            }
             self.context.restore_item(&mut item);
             item[if tool.custom { "input" } else { "arguments" }] = json!("");
             self.output[tool.output] = item.clone();
@@ -208,6 +196,9 @@ impl ResponsesStreamAdapter {
             self.output[tool.output]["name"] = json!(self.context.identity(&tool.name).0);
             self.output[tool.output][if tool.custom { "input" } else { "arguments" }] =
                 json!(tool.args);
+            if let Some(extra_content) = &tool.extra_content {
+                self.output[tool.output]["extra_content"] = extra_content.clone();
+            }
         }
         for event in raw {
             events.push(self.event(event));
@@ -283,7 +274,7 @@ impl ResponsesStreamAdapter {
                     self.add_tool(call, &mut events)?;
                 }
             }
-            if let Some(call) = delta.get("function_call") {
+            if let Some(call) = delta.get("function_call").filter(|v| !v.is_null()) {
                 let generated = self
                     .tools
                     .get(&0)
@@ -431,5 +422,101 @@ impl ResponsesStreamAdapter {
 }
 
 #[cfg(test)]
-#[path = "chat_upstream_stream_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::modules::codex_native_api::events::SseDecoder;
+
+    fn completed_response(frames: &[Value]) -> Value {
+        let mut adapter = ResponsesStreamAdapter::new("test".into());
+        for frame in frames {
+            adapter.push(frame).unwrap();
+        }
+        let event = adapter.finish_done().unwrap().pop().unwrap();
+        assert_eq!(event["type"], "response.completed");
+        event["response"].clone()
+    }
+
+    #[test]
+    fn null_function_call_preserves_reasoning_and_text() {
+        let sse = br#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":"Thinking","function_call":null,"tool_calls":null},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"OK","function_call":null,"tool_calls":null},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#;
+        let mut decoder = SseDecoder::without_output_repair(4096);
+        let frames = decoder.push(sse).unwrap();
+        assert!(decoder.done);
+        let response = completed_response(&frames);
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["summary"][0]["text"], "Thinking");
+        assert_eq!(output[1]["type"], "message");
+        assert_eq!(output[1]["content"][0]["text"], "OK");
+    }
+
+    #[test]
+    fn text_stream_ignores_absent_or_empty_tool_fields() {
+        for delta in [
+            json!({"content":"OK"}),
+            json!({"content":"OK","tool_calls":null}),
+            json!({"content":"OK","tool_calls":[]}),
+            json!({"content":"OK","function_call":null}),
+        ] {
+            let response = completed_response(&[
+                json!({"choices":[{"delta":delta,"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
+            ]);
+            assert_eq!(response["status"], "completed");
+            assert_eq!(response["usage"]["total_tokens"], 3);
+            assert_eq!(response["output"].as_array().unwrap().len(), 1);
+            assert_eq!(response["output"][0]["content"][0]["text"], "OK");
+        }
+    }
+
+    #[test]
+    fn legacy_function_call_still_gets_a_call_id() {
+        let response = completed_response(&[json!({"choices":[{
+            "delta":{"function_call":{"name":"lookup","arguments":"{}"}},
+            "finish_reason":"function_call"
+        }]})]);
+        let call = &response["output"][0];
+        assert_eq!(call["type"], "function_call");
+        assert!(!call["call_id"].as_str().unwrap().is_empty());
+        assert_eq!(call["name"], "lookup");
+        assert_eq!(call["arguments"], "{}");
+    }
+
+    #[test]
+    fn null_function_call_does_not_claim_a_later_tool_calls_id() {
+        let response = completed_response(&[
+            json!({"choices":[{"delta":{"role":"assistant","function_call":null}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function",
+                "function":{"name":"lookup","arguments":"{\"x\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},
+                "finish_reason":"tool_calls"}]}),
+        ]);
+        assert_eq!(response["output"].as_array().unwrap().len(), 1);
+        let call = &response["output"][0];
+        assert_eq!(call["call_id"], "call_1");
+        assert_eq!(call["name"], "lookup");
+        assert_eq!(call["arguments"], r#"{"x":1}"#);
+    }
+
+    #[test]
+    fn incomplete_tool_calls_still_fail_at_done() {
+        for delta in [
+            json!({"function_call":{"arguments":"{}"}}),
+            json!({"tool_calls":[{"index":0,"function":{"name":"lookup"}}]}),
+        ] {
+            let mut adapter = ResponsesStreamAdapter::new("test".into());
+            adapter.push(&json!({"choices":[{"delta":delta}]})).unwrap();
+            assert_eq!(
+                adapter.finish_done().unwrap_err().message,
+                "Chat stream ended before tool call ID and name"
+            );
+        }
+    }
+}

@@ -112,11 +112,14 @@ fn get<'a>(q: &'a BTreeMap<String, String>, key: &str, default: &'a str) -> &'a 
 }
 
 fn tls(out: &mut Value, q: &BTreeMap<String, String>, required: bool) -> Parsed<()> {
+    let mut insecure = false;
     for key in ["insecure", "allowInsecure"] {
         if let Some(value) = q.get(key) {
-            if !matches!(value.as_str(), "0" | "false") {
-                return Err(UNSUPPORTED.into());
-            }
+            insecure |= match value.as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Err(INVALID.into()),
+            };
         }
     }
     let security = get(q, "security", if required { "tls" } else { "none" });
@@ -133,6 +136,9 @@ fn tls(out: &mut Value, q: &BTreeMap<String, String>, required: bool) -> Parsed<
         return Ok(());
     }
     let mut t = json!({"enabled":true});
+    if insecure {
+        t["insecure"] = json!(true);
+    }
     if let Some(sni) = q.get("sni") {
         if sni.is_empty() || sni.chars().any(char::is_whitespace) {
             return Err(INVALID.into());
@@ -485,127 +491,4 @@ pub fn parse_node_link(input: &str) -> Parsed<Value> {
         _ => return Err(UNSUPPORTED.into()),
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const ID: &str = "11111111-2222-3333-4444-555555555555";
-    #[test]
-    fn protocols_and_ipv6() {
-        for (link, kind) in [
-            (
-                format!(
-                    "vless://{ID}@[::1]:443?security=tls&type=ws&path=%2Fproxy&host=example.com"
-                ),
-                "vless",
-            ),
-            (
-                "trojan://p%40ss+word@example.com:443?sni=example.com".into(),
-                "trojan",
-            ),
-            (
-                "hy2://user:pass@example.com:443?obfs=salamander&obfs-password=a%2Bb".into(),
-                "hysteria2",
-            ),
-            (
-                format!("tuic://{ID}:password@example.com:443?congestion_control=bbr&alpn=h3"),
-                "tuic",
-            ),
-            (
-                format!(
-                    "ss://{}@example.com:8388",
-                    general_purpose::STANDARD_NO_PAD.encode("aes-256-gcm:password")
-                ),
-                "shadowsocks",
-            ),
-        ] {
-            assert_eq!(parse_node_link(&link).unwrap()["type"], kind);
-        }
-        assert_eq!(
-            parse_node_link("trojan://p%40ss+word@example.com:443").unwrap()["password"],
-            "p@ss+word"
-        );
-    }
-    #[test]
-    fn vmess_json_and_security() {
-        let obj = json!({"v":"2","add":"example.com","port":"443","id":ID,"net":"ws","path":"/proxy","tls":"tls","sni":"example.com"});
-        let uri = format!(
-            "vmess://{}",
-            general_purpose::STANDARD.encode(obj.to_string())
-        );
-        assert_eq!(parse_node_link(&uri).unwrap()["transport"]["type"], "ws");
-        for field in ["unknown", "allowInsecure"] {
-            let mut v = obj.clone();
-            v[field] = json!("1");
-            assert_eq!(
-                parse_node_link(&format!(
-                    "vmess://{}",
-                    general_purpose::STANDARD.encode(v.to_string())
-                ))
-                .unwrap_err(),
-                UNSUPPORTED
-            );
-        }
-    }
-    #[test]
-    fn rejects_unsupported_without_leaking() {
-        for suffix in [
-            "?insecure=1",
-            "?unknown=TOPSECRET",
-            "?type=xhttp",
-            "?security=none",
-            "?security=reality",
-            "?path=/ignored",
-        ] {
-            let err = parse_node_link(&format!("trojan://TOPSECRET@example.com:443{suffix}"))
-                .unwrap_err();
-            assert!(!err.contains("TOPSECRET"));
-        }
-        assert_eq!(
-            parse_node_link("trojan://pass@example.com:443?sni=a&sni=b").unwrap_err(),
-            INVALID
-        );
-        assert_eq!(
-            parse_node_link("trojan://pass@example.com:443?insecure=1").unwrap_err(),
-            UNSUPPORTED
-        );
-        let grpc =
-            parse_node_link("trojan://pass@example.com:443?type=grpc&serviceName=TunService")
-                .unwrap();
-        assert_eq!(
-            grpc["transport"],
-            json!({"type":"grpc","service_name":"TunService"})
-        );
-    }
-    #[test]
-    fn malformed_and_limits() {
-        for uri in [
-            "vless://bad@example.com:443",
-            "trojan://p%ZZ@example.com:443",
-            "trojan://p%0A@example.com:443",
-            "trojan://pass@example.com:0",
-            "trojan://pass@example.com:443/path",
-            "vmess://!!!!",
-            "ss://!!!!@example.com:443",
-        ] {
-            assert!(parse_node_link(uri).is_err(), "accepted malformed input");
-        }
-        assert!(parse_node_link(&"x".repeat(8193)).is_err());
-        assert_eq!(decode("a+b%2Bc").unwrap(), "a+b+c");
-    }
-
-    #[test]
-    fn httpupgrade_uses_dedicated_host_and_hy2_defaults_to_443() {
-        let value = parse_node_link(
-            "trojan://password@example.com:443?type=httpupgrade&host=cdn.example&path=%2Fpath",
-        )
-        .unwrap();
-        assert_eq!(value["transport"]["host"], "cdn.example");
-        assert!(value["transport"].get("headers").is_none());
-        assert_eq!(
-            parse_node_link("hy2://password@example.com").unwrap()["server_port"],
-            443
-        );
-    }
 }

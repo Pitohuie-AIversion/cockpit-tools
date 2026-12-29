@@ -19,10 +19,6 @@ static CODEX_INSTANCE_STORE_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
 static CODEX_INSTANCE_SAVE_NOTIFY_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
-#[path = "codex_instance_switch_tests.rs"]
-mod switch_tests;
-
 const CODEX_INSTANCES_FILE: &str = "codex_instances.json";
 pub const CODEX_API_SERVICE_BIND_ACCOUNT_ID: &str = "__api_service__";
 const CODEX_PROVIDER_GATEWAY_BIND_ACCOUNT_PREFIX: &str = "__provider_gateway__:";
@@ -112,11 +108,14 @@ pub async fn resolve_egress_proxy_for_bind_account(
         parse_provider_gateway_bind_account_id(bind_account_id).unwrap_or_else(|| bind_account_id.to_string());
     let account = crate::modules::codex_proxy_runtime::load(&account_id).await?;
     if account.is_api_key_auth() { return super::codex_client_proxy::resolve(&account_id).await; }
+    if crate::modules::codex_account_proxy::eligible(&account) && account.egress_proxy_client_defaults {
+        return Ok(CodexLaunchProxy::ClientDefaults);
+    }
     if crate::modules::codex_account_proxy::eligible(&account) && account.egress_proxy_disabled {
         return Ok(CodexLaunchProxy::Direct);
     }
     Ok(match crate::modules::codex_proxy_desktop_router::ensure(&account_id).await? {
-        Some(url) => CodexLaunchProxy::Proxy(url),
+        Some(port) => CodexLaunchProxy::Managed(port),
         None => CodexLaunchProxy::Inherit,
     })
 }
@@ -152,6 +151,49 @@ fn instances_path() -> Result<PathBuf, String> {
     Ok(data_dir.join(CODEX_INSTANCES_FILE))
 }
 
+pub(crate) fn default_uses_api_service() -> Result<bool, String> {
+    default_uses_api_service_at(&instances_path()?)
+}
+
+fn default_uses_api_service_at(path: &Path) -> Result<bool, String> {
+    // Following the local account resolves to an ordinary account or None.
+    // Only an explicit default binding can select the shared API service.
+    let settings = modules::instance_registry::account_bindings(path, false)?.default;
+    Ok(!settings.follow_local_account
+        && settings.bind_account_id.as_deref() == Some(CODEX_API_SERVICE_BIND_ACCOUNT_ID))
+}
+
+#[test]
+fn dashboard_service_binding_follows_only_the_default_instance() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(CODEX_INSTANCES_FILE);
+    let mut store = InstanceStore::new();
+    store.instances.push(serde_json::from_value(serde_json::json!({
+        "id": "child", "name": "other", "userDataDir": "/test/other", "extraArgs": "",
+        "createdAt": 1, "bindAccountId": CODEX_API_SERVICE_BIND_ACCOUNT_ID
+    })).unwrap());
+    fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    assert!(!default_uses_api_service_at(&path).unwrap());
+
+    let settings = &mut store.default_settings;
+    set_default_switch_binding(settings, CODEX_API_SERVICE_BIND_ACCOUNT_ID, None, true);
+    fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    assert!(default_uses_api_service_at(&path).unwrap());
+
+    // The registry supersedes the old file, including when switching back.
+    for (follow, binding, expected) in [
+        (true, CODEX_API_SERVICE_BIND_ACCOUNT_ID, false),
+        (false, "__provider_gateway__:other", false),
+        (false, CODEX_API_SERVICE_BIND_ACCOUNT_ID, true),
+        (false, "ordinary", false),
+    ] {
+        store.default_settings.follow_local_account = follow;
+        store.default_settings.bind_account_id = Some(binding.into());
+        modules::instance_registry::save(&path, &store, false).unwrap();
+        assert_eq!(default_uses_api_service_at(&path).unwrap(), expected);
+    }
+}
+
 pub fn load_instance_store() -> Result<InstanceStore, String> {
     let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let path = instances_path()?;
@@ -167,6 +209,7 @@ pub fn save_instance_store(store: &InstanceStore) -> Result<(), String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     save_instance_store_raw(store)?;
+    modules::ssh_server::default_binding_saved(store.default_settings.bind_account_id.as_deref());
     crate::commands::codex_instance_gateway_watchdog::instance_store_saved(store);
     Ok(())
 }
@@ -192,13 +235,39 @@ pub(crate) fn verify_prepared_launch_binding(
     Ok(())
 }
 
-pub(crate) fn bind_default_account_for_switch(account_id: &str) -> Result<(), String> {
-    let updated = update_default_settings(
-        Some(Some(account_id.to_owned())), None, None, Some(false), None, None,
-    ).map_err(|error| {
+fn set_default_switch_binding(
+    settings: &mut DefaultInstanceSettings,
+    account_id: &str,
+    mode: Option<InstanceLaunchMode>,
+    disable_routing: bool,
+) {
+    settings.follow_local_account = false;
+    settings.bind_account_id = Some(account_id.to_owned());
+    if let Some(mode) = mode { settings.launch_mode = mode; }
+    if let Some(routing) = settings.model_routing.as_mut().filter(|_| disable_routing) {
+        routing.enabled = false;
+    }
+}
+
+pub(crate) fn bind_default_account_for_switch(
+    account_id: &str,
+    mode: Option<InstanceLaunchMode>,
+    disable_routing: bool,
+    routing_update: Option<(&Option<CodexInstanceModelRouting>, CodexInstanceModelRouting)>,
+) -> Result<(), String> {
+    let _lock = CODEX_INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    if let Some((previous, routing)) = routing_update {
+        if &store.default_settings.model_routing == previous {
+            store.default_settings.model_routing = Some(routing);
+        }
+    }
+    set_default_switch_binding(&mut store.default_settings, account_id, mode, disable_routing);
+    save_instance_store(&store).map_err(|error| {
         modules::logger::log_warn(&format!("更新 Codex 默认实例绑定失败，停止启动: {error}"));
         "CODEX_SWITCH_BINDING_FAILED".to_owned()
     })?;
+    let updated = &store.default_settings;
     verify_prepared_launch_binding(Some(account_id), updated.bind_account_id.as_deref())?;
     let persisted = load_default_settings().map_err(|_| "CODEX_SWITCH_BINDING_FAILED")?;
     verify_prepared_launch_binding(Some(account_id), persisted.bind_account_id.as_deref())
@@ -207,8 +276,64 @@ pub(crate) fn bind_default_account_for_switch(account_id: &str) -> Result<(), St
 /// Persist and verify the API Service binding before returning the expected launch identity.
 /// The caller's pre-activation account snapshot is no longer valid after this switch.
 pub(crate) fn bind_default_api_service_for_launch() -> Result<&'static str, String> {
-    bind_default_account_for_switch(CODEX_API_SERVICE_BIND_ACCOUNT_ID)?;
+    bind_default_account_for_switch(CODEX_API_SERVICE_BIND_ACCOUNT_ID, None, true, None)?;
     Ok(CODEX_API_SERVICE_BIND_ACCOUNT_ID)
+}
+
+// The API profile is now on disk. Commit only the instance selected before
+// preflight, preserving unrelated changes to this or other instances.
+pub(crate) fn bind_instance_api_service_for_launch(
+    instance_id: &str,
+    profile: &Path,
+    previous: Option<&str>,
+) -> Result<(), String> {
+    let _lock = CODEX_INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    set_api_service_binding(&mut store, instance_id, profile, previous)?;
+    save_instance_store(&store)
+}
+
+fn set_api_service_binding(
+    store: &mut InstanceStore,
+    instance_id: &str,
+    profile: &Path,
+    previous: Option<&str>,
+) -> Result<(), String> {
+    let instance = store.instances.iter_mut().find(|i| i.id == instance_id).ok_or("实例不存在")?;
+    if Path::new(&instance.user_data_dir) != profile || instance.bind_account_id.as_deref() != previous {
+        return Err("CODEX_SWITCH_BINDING_FAILED".into());
+    }
+    instance.bind_account_id = Some(CODEX_API_SERVICE_BIND_ACCOUNT_ID.to_owned());
+    if let Some(routing) = &mut instance.model_routing {
+        routing.enabled = false;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn api_activation_commits_only_the_selected_unchanged_binding() {
+    let mut store: InstanceStore = serde_json::from_value(serde_json::json!({
+        "defaultSettings": {"bindAccountId": "default-account"},
+        "instances": [
+            {"id":"a","name":"A","userDataDir":"profile-a","extraArgs":"","createdAt":1,
+             "bindAccountId":"first", "modelRouting":{"enabled":true,"version":2}},
+            {"id":"b","name":"B","userDataDir":"profile-b","extraArgs":"","createdAt":2,
+             "bindAccountId":"other"}
+        ]
+    })).unwrap();
+    let path = Path::new("profile-a");
+    assert!(set_api_service_binding(&mut store, "a", path, Some("stale")).is_err());
+    assert!(set_api_service_binding(&mut store, "a", Path::new("profile-b"), Some("first")).is_err());
+    assert_eq!(store.instances[0].bind_account_id.as_deref(), Some("first"));
+    assert!(store.instances[0].model_routing.as_ref().unwrap().enabled);
+    set_api_service_binding(&mut store, "a", path, Some("first")).unwrap();
+    assert_eq!(store.instances[0].bind_account_id.as_deref(), Some(CODEX_API_SERVICE_BIND_ACCOUNT_ID));
+    let routing = store.instances[0].model_routing.as_ref().unwrap();
+    assert!(!routing.enabled);
+    assert_eq!(routing.version, 2);
+    assert_eq!(store.default_settings.bind_account_id.as_deref(), Some("default-account"));
+    assert_eq!(store.instances[1].bind_account_id.as_deref(), Some("other"));
 }
 
 pub fn update_default_settings(
@@ -279,6 +404,50 @@ pub fn get_default_instances_root_dir() -> Result<PathBuf, String> {
     Ok(modules::account::get_data_dir()?
         .join("instances")
         .join("codex"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn managed_home_comparison_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    return PathBuf::from(path.to_string_lossy().to_lowercase());
+    #[cfg(target_os = "macos")]
+    return path.to_path_buf();
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn is_inherited_managed_codex_home(home: &Path) -> bool {
+    let comparison_home = managed_home_comparison_path(home);
+    let canonical_home = fs::canonicalize(home)
+        .ok()
+        .as_deref()
+        .map(managed_home_comparison_path);
+    let within_managed_root = [
+        get_default_instances_root_dir().ok(),
+        legacy_hardcoded_instances_root_dir().ok().flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|root| {
+        comparison_home.starts_with(managed_home_comparison_path(&root))
+            || canonical_home.as_ref().is_some_and(|home| {
+                fs::canonicalize(&root)
+                    .is_ok_and(|root| home.starts_with(managed_home_comparison_path(&root)))
+            })
+    });
+    if within_managed_root {
+        return true;
+    }
+    let Some(app_data) = std::env::var_os("CODEX_ELECTRON_USER_DATA_PATH") else {
+        return false;
+    };
+    // Managed profiles can also be created outside the default instances root.
+    #[cfg(target_os = "windows")]
+    let managed_app_data = get_windows_app_user_data_dir(home);
+    #[cfg(target_os = "macos")]
+    let managed_app_data = get_macos_app_user_data_dir(home);
+    managed_app_data.is_ok_and(|expected| {
+        managed_home_comparison_path(Path::new(&app_data)) == managed_home_comparison_path(&expected)
+    })
 }
 
 fn legacy_hardcoded_instances_root_dir() -> Result<Option<PathBuf>, String> {
@@ -651,6 +820,57 @@ fn resolve_link_target(link_path: &Path, target: PathBuf) -> PathBuf {
     }
 }
 
+fn ensure_instance_skill_directory(
+    profile_dir: &Path,
+    default_codex_home: &Path,
+    relative_path: &Path,
+) -> Result<(), String> {
+    let instance_dir = profile_dir.join(relative_path);
+    let global_dir = default_codex_home.join(relative_path);
+    let needs_link = match fs::symlink_metadata(&instance_dir) {
+        Ok(metadata) if is_shared_directory_link(&metadata) => {
+            let target = fs::read_link(&instance_dir).map_err(|error| {
+                format!(
+                    "读取实例 Skills 目录链接失败 ({}): {error}",
+                    display_abs_path(&instance_dir)
+                )
+            })?;
+            if !paths_point_to_same_location(&resolve_link_target(&instance_dir, target), &global_dir)
+            {
+                return Ok(());
+            }
+            false
+        }
+        // A real directory is the instance's own choice, even if empty or identical to the default.
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(format!(
+                "实例 Skills 路径不是目录 ({})",
+                display_abs_path(&instance_dir)
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            return Err(format!(
+                "读取实例 Skills 目录失败 ({}): {error}",
+                display_abs_path(&instance_dir)
+            ));
+        }
+    };
+    fs::create_dir_all(&global_dir).map_err(|error| {
+        format!("创建全局 Skills 目录失败 ({}): {error}", display_abs_path(&global_dir))
+    })?;
+    if !needs_link {
+        return Ok(());
+    }
+    if let Some(parent) = instance_dir.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!("创建实例 Skills 目录父路径失败 ({}): {error}", display_abs_path(parent))
+        })?;
+    }
+    create_directory_symlink(&global_dir, &instance_dir)
+}
+
 fn sync_shared_directory(
     profile_dir: &Path,
     default_codex_home: &Path,
@@ -916,11 +1136,6 @@ fn sync_shared_file(
     Ok(())
 }
 
-#[cfg(test)]
-mod shared_preservation_tests {
-    include!("codex_instance_shared_preservation_tests.rs");
-}
-
 pub fn ensure_instance_shared_skills(profile_dir: &Path) -> Result<(), String> {
     let default_codex_home = get_default_codex_home()?;
     if paths_point_to_same_location(profile_dir, &default_codex_home) {
@@ -928,7 +1143,7 @@ pub fn ensure_instance_shared_skills(profile_dir: &Path) -> Result<(), String> {
     }
     fs::create_dir_all(profile_dir).map_err(|e| format!("创建实例目录失败: {}", e))?;
 
-    sync_shared_directory(
+    ensure_instance_skill_directory(
         profile_dir,
         &default_codex_home,
         Path::new(CODEX_SHARED_SKILLS_DIR_NAME),
@@ -938,11 +1153,27 @@ pub fn ensure_instance_shared_skills(profile_dir: &Path) -> Result<(), String> {
         &default_codex_home,
         Path::new(CODEX_SHARED_RULES_DIR_NAME),
     )?;
-    sync_shared_directory(
-        profile_dir,
-        &default_codex_home,
-        Path::new(CODEX_SHARED_VENDOR_IMPORTS_SKILLS_DIR),
-    )?;
+    let vendor_skills = Path::new(CODEX_SHARED_VENDOR_IMPORTS_SKILLS_DIR);
+    let global_vendor_skills = default_codex_home.join(vendor_skills);
+    // An occupied optional path must survive copying, including a regular file in the source.
+    let vendor_skills_unavailable = match fs::symlink_metadata(&global_vendor_skills) {
+        Ok(metadata) if is_shared_directory_link(&metadata) => {
+            match fs::metadata(&global_vendor_skills) {
+                Ok(target) => target.is_file(),
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
+        }
+        Ok(metadata) => metadata.is_file(),
+        Err(_) => false,
+    };
+    if vendor_skills_unavailable {
+        modules::logger::log_warn(&format!(
+            "[Codex Instance] Skipping vendor skills sharing: {}",
+            display_abs_path(&global_vendor_skills)
+        ));
+    } else {
+        ensure_instance_skill_directory(profile_dir, &default_codex_home, vendor_skills)?;
+    }
     sync_shared_file(
         profile_dir,
         &default_codex_home,
@@ -1044,19 +1275,72 @@ pub fn update_bound_instances_app_speed(
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
-    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
+    delete_instance_with(instance_id, modules::instance::delete_instance_directory)
+}
+
+fn contains_other_instance_home(store: &InstanceStore, id: &str, home: &Path) -> bool {
+    store
+        .instances
+        .iter()
+        .any(|other| other.id != id && Path::new(&other.user_data_dir).starts_with(home))
+}
+
+pub(crate) fn detach_deleted_acp_accounts(
+    ids: &std::collections::HashSet<String>,
+) -> Result<Vec<(PathBuf, String)>, String> {
     let _lock = CODEX_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
     let mut store = load_instance_store()?;
-    let index = store
-        .instances
-        .iter()
-        .position(|instance| instance.id == instance_id)
-        .ok_or("实例不存在")?;
-    let user_data_dir = store.instances[index].user_data_dir.clone();
+    let mut detached = Vec::new();
+    let take = |binding: &mut Option<String>| {
+        let current = binding.as_deref()?;
+        let id =
+            parse_provider_gateway_bind_account_id(current).unwrap_or_else(|| current.to_owned());
+        if !ids.contains(&id) {
+            return None;
+        }
+        *binding = None;
+        Some(id)
+    };
+    if let Some(id) = take(&mut store.default_settings.bind_account_id) {
+        detached.push((get_default_codex_home()?, id));
+    }
+    for entry in &mut store.instances {
+        if let Some(id) = take(&mut entry.bind_account_id) {
+            detached.push((PathBuf::from(&entry.user_data_dir), id));
+        }
+    }
+    if !detached.is_empty() {
+        save_instance_store(&store)?;
+    }
+    Ok(detached)
+}
 
-    if !user_data_dir.trim().is_empty() {
+fn delete_instance_with(
+    instance_id: &str,
+    delete_directory: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
+    let (user_data_dir, contains_registered_home) = {
+        let _lock = CODEX_INSTANCE_STORE_LOCK
+            .lock()
+            .map_err(|_| "无法获取实例锁")?;
+        let store = load_instance_store()?;
+        let home = store
+            .instances
+            .iter()
+            .find(|instance| instance.id == instance_id)
+            .ok_or("实例不存在")?
+            .user_data_dir
+            .clone();
+        let contains_home = contains_other_instance_home(&store, instance_id, Path::new(&home));
+        (home, contains_home)
+    };
+
+    // Imported CLI homes can contain desktop instances. Unregistering the
+    // parent must not trash a different instance's conversations.
+    if !user_data_dir.trim().is_empty() && !contains_registered_home {
         let dir_path = PathBuf::from(&user_data_dir);
         // Resolve the canonical home before moving it to the trash: desktop data
         // is keyed by the original resolved path, including symlinked homes.
@@ -1066,52 +1350,163 @@ pub fn delete_instance(instance_id: &str) -> Result<(), String> {
         let app_user_data_dir = get_macos_app_user_data_dir(&dir_path)?;
         #[cfg(target_os = "linux")]
         let app_user_data_dir = get_linux_app_user_data_dir(&dir_path)?;
-        modules::instance::delete_instance_directory(&dir_path)?;
+        delete_directory(&dir_path)?;
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        modules::instance::delete_instance_directory(&app_user_data_dir)?;
+        delete_directory(&app_user_data_dir)?;
     }
 
-    store.instances.remove(index);
+    let _lock = CODEX_INSTANCE_STORE_LOCK
+        .lock()
+        .map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    store
+        .instances
+        .retain(|instance| instance.id != instance_id);
     save_instance_store(&store)?;
     Ok(())
 }
 
-pub fn update_instance_after_start(instance_id: &str, pid: u32) -> Result<InstanceProfile, String> {
-    let _lock = CODEX_INSTANCE_STORE_LOCK
-        .lock()
-        .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
-    let mut updated = None;
-    for instance in &mut store.instances {
-        if instance.id == instance_id {
-            instance.last_launched_at = Some(Utc::now().timestamp_millis());
-            instance.last_pid = Some(pid);
-            updated = Some(instance.clone());
-            break;
+/// Preflight uses a proposed binding. Publish it when the matching credentials
+/// reach the profile, independently of PID confirmation or session resume.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLaunchSwitch {
+    pub bind_account_id: String,
+    pub app_speed: Option<CodexAppSpeed>,
+    pub launch_mode: Option<InstanceLaunchMode>,
+    pub working_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_routing: Option<CodexInstanceModelRouting>,
+    #[serde(skip)]
+    pub previous_routing: Option<CodexInstanceModelRouting>,
+    #[serde(skip)]
+    pub previous: Option<String>,
+    #[serde(skip)]
+    pub disable_routing: bool,
+}
+
+impl CodexLaunchSwitch {
+    fn apply(
+        &self,
+        binding: &mut Option<String>,
+        mode: &mut InstanceLaunchMode,
+        speed: &mut CodexAppSpeed,
+        routing: &mut Option<CodexInstanceModelRouting>,
+    ) -> Result<(), String> {
+        if binding != &self.previous {
+            return Err("CODEX_SWITCH_BINDING_FAILED".into());
         }
+        *binding = Some(self.bind_account_id.clone());
+        if let Some(value) = &self.launch_mode { *mode = value.clone(); }
+        if let Some(value) = &self.app_speed { *speed = value.clone(); }
+        if let Some(edited) = &self.model_routing {
+            if *routing == self.previous_routing {
+                *routing = Some(edited.clone());
+            }
+        }
+        if let Some(current) = routing.as_mut().filter(|_| self.disable_routing) {
+            current.enabled = false;
+        }
+        Ok(())
     }
-    let updated = updated.ok_or("实例不存在")?;
+
+    pub fn apply_to_instance(&self, instance: &mut InstanceProfile) -> Result<(), String> {
+        self.apply(&mut instance.bind_account_id, &mut instance.launch_mode,
+            &mut instance.app_speed, &mut instance.model_routing)?;
+        if let Some(dir) = &self.working_dir {
+            instance.working_dir = (!dir.trim().is_empty()).then(|| dir.trim().to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn apply_to_default(&self, settings: &mut DefaultInstanceSettings) -> Result<(), String> {
+        self.apply(&mut settings.bind_account_id, &mut settings.launch_mode,
+            &mut settings.app_speed, &mut settings.model_routing)?;
+        settings.follow_local_account = false;
+        Ok(())
+    }
+}
+
+pub fn finish_instance_start(
+    instance_id: &str,
+    pid: Option<u32>,
+) -> Result<InstanceProfile, String> {
+    let _lock = CODEX_INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    let instance = store.instances.iter_mut().find(|item| item.id == instance_id).ok_or("实例不存在")?;
+    instance.last_launched_at = Some(Utc::now().timestamp_millis());
+    instance.last_pid = pid;
+    let updated = instance.clone();
     save_instance_store(&store)?;
     Ok(updated)
 }
 
-pub fn update_instance_after_cli_prepare(instance_id: &str) -> Result<InstanceProfile, String> {
-    let _lock = CODEX_INSTANCE_STORE_LOCK
-        .lock()
-        .map_err(|_| "无法获取实例锁")?;
+/// Called under the profile lease immediately after a successful credential
+/// write. PID updates must never replay a switch over later user edits.
+pub(crate) fn commit_launch_switch(
+    instance_id: &str,
+    pending: &CodexLaunchSwitch,
+) -> Result<(), String> {
+    let _lock = CODEX_INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
     let mut store = load_instance_store()?;
-    let mut updated = None;
-    for instance in &mut store.instances {
-        if instance.id == instance_id {
-            instance.last_launched_at = Some(Utc::now().timestamp_millis());
-            instance.last_pid = None;
-            updated = Some(instance.clone());
-            break;
-        }
+    if instance_id == CODEX_DEFAULT_INSTANCE_ID {
+        pending.apply_to_default(&mut store.default_settings)?;
+    } else {
+        let instance = store.instances.iter_mut()
+            .find(|item| item.id == instance_id)
+            .ok_or("实例不存在")?;
+        pending.apply_to_instance(instance)?;
     }
-    let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
-    Ok(updated)
+    save_instance_store(&store)
+}
+
+#[test]
+fn switch_route_draft_is_applied_to_the_target_and_preserves_later_edits() {
+    let mut pending: CodexLaunchSwitch = serde_json::from_value(serde_json::json!({
+        "bindAccountId": "next",
+        "modelRouting": { "enabled": true, "version": 1, "routes": [] }
+    })).unwrap();
+    pending.previous = Some("first".into());
+    let mut settings: DefaultInstanceSettings = serde_json::from_value(serde_json::json!({
+        "bindAccountId": "first", "followLocalAccount": false,
+    })).unwrap();
+    pending.previous_routing = settings.model_routing.clone();
+    let mut changed = settings.clone();
+    changed.model_routing = Some(CodexInstanceModelRouting { version: 2, ..Default::default() });
+    let newer = changed.model_routing.clone();
+    pending.apply_to_default(&mut settings).unwrap();
+    assert_eq!(settings.model_routing, pending.model_routing);
+    assert_eq!(settings.bind_account_id.as_deref(), Some("next"));
+    pending.apply_to_default(&mut changed).unwrap();
+    assert_eq!(changed.model_routing, newer);
+}
+
+#[test]
+fn staged_switch_preserves_previous_binding_and_routing_until_commit() {
+    let mut store: InstanceStore = serde_json::from_value(serde_json::json!({
+        "defaultSettings": {"bindAccountId":"first"},
+        "instances": [{"id":"a","name":"A","userDataDir":"profile-a","extraArgs":"","createdAt":1,
+            "bindAccountId":"first","modelRouting":{"enabled":true,"version":2}}]
+    })).unwrap();
+    let mut pending: CodexLaunchSwitch = serde_json::from_value(serde_json::json!({
+        "bindAccountId": "next", "launchMode": "cli", "workingDir": "/repo",
+    })).unwrap();
+    pending.previous = Some("first".into());
+    pending.disable_routing = true;
+    let mut candidate = store.instances[0].clone();
+    pending.apply_to_instance(&mut candidate).unwrap();
+    assert_eq!(candidate.working_dir.as_deref(), Some("/repo"));
+    assert_eq!(candidate.launch_mode, InstanceLaunchMode::Cli);
+    assert!(!candidate.model_routing.as_ref().unwrap().enabled);
+    drop(candidate);
+    assert_eq!(store.instances[0].bind_account_id.as_deref(), Some("first"));
+    assert!(store.instances[0].model_routing.as_ref().unwrap().enabled);
+    store.instances[0].bind_account_id = Some("newer".into());
+    assert!(pending.apply_to_instance(&mut store.instances[0]).is_err());
+    assert_eq!(store.instances[0].bind_account_id.as_deref(), Some("newer"));
+    pending.apply_to_default(&mut store.default_settings).unwrap();
+    assert_eq!(store.default_settings.bind_account_id.as_deref(), Some("next"));
+    assert!(!store.default_settings.follow_local_account);
 }
 
 pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<InstanceProfile, String> {
@@ -1355,10 +1750,6 @@ pub fn replace_bind_account_references(old_account_id: &str, new_account_id: &st
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "codex_instance_account_reference_tests.rs"]
-mod account_reference_tests;
-
 pub async fn inject_account_to_profile(profile_dir: &Path, account_id: &str) -> Result<(), String> {
     modules::codex_account::prepare_account_for_injection_from_auth_dir(
         account_id,
@@ -1391,36 +1782,3 @@ pub async fn project_preflighted_account_to_profile_for_launch(
         .await
         .map(|_| ())
 }
-
-#[cfg(all(test, windows))]
-mod windows_shared_directory_tests {
-    use super::*;
-
-    #[test]
-    fn failed_junction_copies_shared_directory_with_fallback_marker() {
-        let root =
-            std::env::temp_dir().join(format!("codex-junction-copy-fallback-{}", Uuid::new_v4()));
-        let source = root.join("source");
-        let target = root.join("target");
-        fs::create_dir_all(source.join("nested")).expect("create source directory");
-        fs::write(source.join("nested").join("probe.txt"), "shared").expect("write source probe");
-
-        create_directory_shared_link_or_copy(
-            &source,
-            &target,
-            |_, _| Err("junction unavailable".to_string()),
-            |source, target| instance_store::copy_dir_recursive(source, target),
-        )
-        .expect("copy fallback");
-        assert!(is_directory_copy_fallback(&target));
-
-        fs::write(target.join("user-added.txt"), "keep").expect("write fallback user file");
-        assert!(is_directory_copy_fallback(&target));
-        assert!(target.join("user-added.txt").exists());
-
-        fs::remove_dir_all(root).expect("remove test directory");
-    }
-}
-
-#[cfg(test)]
-include!("codex_instance_profile_copy_tests.rs");

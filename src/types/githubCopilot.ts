@@ -17,6 +17,7 @@ export interface GitHubCopilotAccount {
   copilot_chat_enabled?: boolean | null;
   copilot_expires_at?: number | null;
   copilot_refresh_in?: number | null;
+  copilot_token_based_billing?: boolean | null;
   copilot_quota_snapshots?: unknown;
   copilot_quota_reset_date?: string | null;
   copilot_limited_user_quotas?: unknown;
@@ -26,6 +27,7 @@ export interface GitHubCopilotAccount {
 
   created_at: number;
   last_used: number;
+  last_switched_at?: number | null;
 
   // ---- 兼容旧 UI（从 Codex 页面复制而来） ----
   // 这些字段不会由后端直接返回，需要在前端做映射/派生。
@@ -94,7 +96,11 @@ function resolvePlanFromSku(sku: string): GitHubCopilotPlanBadge | null {
   return null;
 }
 
-function getPremiumSnapshot(account: GitHubCopilotAccount): Record<string, unknown> | null {
+export type GitHubCopilotPlanSource = Partial<Pick<GitHubCopilotAccount,
+  'copilot_plan' | 'plan_type' | 'copilot_token' | 'copilot_quota_snapshots'
+>>;
+
+function getPremiumSnapshot(account: GitHubCopilotPlanSource): Record<string, unknown> | null {
   const raw = account.copilot_quota_snapshots as unknown;
   if (!raw || typeof raw !== 'object') return null;
   const snapshots = raw as Record<string, unknown>;
@@ -104,14 +110,14 @@ function getPremiumSnapshot(account: GitHubCopilotAccount): Record<string, unkno
   return snapshot && typeof snapshot === 'object' ? (snapshot as Record<string, unknown>) : null;
 }
 
-function getPremiumEntitlement(account: GitHubCopilotAccount): number | null {
+function getPremiumEntitlement(account: GitHubCopilotPlanSource): number | null {
   const snapshot = getPremiumSnapshot(account);
   if (!snapshot) return null;
   const entitlement = getNumber(snapshot['entitlement']);
   return entitlement != null && entitlement > 0 ? entitlement : null;
 }
 
-function isIndividualLikePlan(account: GitHubCopilotAccount, tokenMap: Record<string, string>): boolean {
+function isIndividualLikePlan(account: GitHubCopilotPlanSource, tokenMap: Record<string, string>): boolean {
   const raw = [
     account.copilot_plan,
     account.plan_type,
@@ -126,7 +132,7 @@ function isIndividualLikePlan(account: GitHubCopilotAccount, tokenMap: Record<st
   return raw.includes('individual') || raw.includes('pro');
 }
 
-export function getGitHubCopilotPlanBadge(account: GitHubCopilotAccount): GitHubCopilotPlanBadge {
+export function getGitHubCopilotPlanBadge(account: GitHubCopilotPlanSource): GitHubCopilotPlanBadge {
   const tokenMap = parseTokenMap(account.copilot_token || '');
   const skuBadge = resolvePlanFromSku(tokenMap['sku'] || '');
   const premiumEntitlement = getPremiumEntitlement(account);

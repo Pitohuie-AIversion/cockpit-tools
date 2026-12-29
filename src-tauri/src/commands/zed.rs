@@ -5,20 +5,26 @@ use crate::models::zed::{ZedAccount, ZedOAuthStartResponse, ZedRuntimeStatus};
 use crate::modules::{logger, zed_account, zed_instance, zed_oauth};
 
 #[tauri::command]
-pub fn list_zed_accounts() -> Result<Vec<ZedAccount>, String> {
-    zed_account::list_accounts_checked()
+pub async fn list_zed_accounts() -> Result<Vec<ZedAccount>, String> {
+    tokio::task::spawn_blocking(zed_account::list_accounts_checked)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn delete_zed_account(app: AppHandle, account_id: String) -> Result<(), String> {
-    zed_account::remove_account(&account_id)?;
+pub async fn delete_zed_account(app: AppHandle, account_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || zed_account::remove_account(&account_id))
+        .await
+        .map_err(|error| error.to_string())??;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn delete_zed_accounts(app: AppHandle, account_ids: Vec<String>) -> Result<(), String> {
-    zed_account::remove_accounts(&account_ids)?;
+pub async fn delete_zed_accounts(app: AppHandle, account_ids: Vec<String>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || zed_account::remove_accounts(&account_ids))
+        .await
+        .map_err(|error| error.to_string())??;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(())
 }
@@ -41,8 +47,15 @@ pub async fn import_zed_from_local(app: AppHandle) -> Result<Vec<ZedAccount>, St
 }
 
 #[tauri::command]
-pub fn export_zed_accounts(account_ids: Vec<String>) -> Result<String, String> {
-    zed_account::export_accounts(&account_ids)
+pub async fn export_zed_accounts(
+    account_ids: Vec<String>,
+    include_report: Option<bool>,
+) -> Result<crate::modules::account_export::Response, String> {
+    tokio::task::spawn_blocking(move || {
+        zed_account::export_accounts(&account_ids)?.response(include_report.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -158,8 +171,16 @@ pub async fn inject_zed_account(app: AppHandle, account_id: String) -> Result<St
         account_id
     ));
 
-    let account = zed_account::inject_account(&account_id)?;
-    let restart_result = zed_instance::restart_default_session();
+    let launch = crate::modules::platform_account_proxy::PreparedLaunch::prepare("zed", Some(&account_id)).await?;
+    let target = account_id.clone();
+    let account = tokio::task::spawn_blocking(move || zed_account::inject_account(&target))
+        .await.map_err(|error| error.to_string())??;
+    crate::modules::provider_current_state::record_switch_time(
+        "Zed",
+        &account_id,
+        zed_account::touch_last_used,
+    );
+    let restart_result = launch.run_blocking(zed_instance::restart_default_session).await;
     let _ = crate::modules::tray::update_tray_menu(&app);
 
     match restart_result {
@@ -173,12 +194,12 @@ pub async fn inject_zed_account(app: AppHandle, account_id: String) -> Result<St
             Ok(format!("切换完成: {}", account.github_login))
         }
         Err(err) => {
-            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 Zed 失败") {
+            if err.starts_with("APP_PATH_NOT_FOUND:") {
                 let _ = app.emit(
                     "app:path_missing",
                     serde_json::json!({
                         "app": "zed",
-                        "retry": { "kind": "switchAccount", "accountId": account_id }
+                        "retry": { "kind": "launchOnly" }
                     }),
                 );
                 logger::log_warn(&format!(
@@ -201,7 +222,7 @@ pub async fn zed_logout_current_account(app: AppHandle) -> Result<String, String
     match restart_result {
         Ok(_) => Ok("已退出当前 Zed 账号".to_string()),
         Err(err) => {
-            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 Zed 失败") {
+            if err.starts_with("APP_PATH_NOT_FOUND:") {
                 let _ = app.emit(
                     "app:path_missing",
                     serde_json::json!({
@@ -222,8 +243,9 @@ pub fn zed_get_runtime_status() -> Result<ZedRuntimeStatus, String> {
 }
 
 #[tauri::command]
-pub fn zed_start_default_session() -> Result<ZedRuntimeStatus, String> {
-    zed_instance::start_default_session()
+pub async fn zed_start_default_session() -> Result<ZedRuntimeStatus, String> {
+    let account = zed_account::resolve_current_account_id();
+    crate::modules::platform_account_proxy::launch("zed", account.as_deref(), zed_instance::start_default_session).await
 }
 
 #[tauri::command]
@@ -232,8 +254,9 @@ pub fn zed_stop_default_session() -> Result<ZedRuntimeStatus, String> {
 }
 
 #[tauri::command]
-pub fn zed_restart_default_session() -> Result<ZedRuntimeStatus, String> {
-    zed_instance::restart_default_session()
+pub async fn zed_restart_default_session() -> Result<ZedRuntimeStatus, String> {
+    let account = zed_account::resolve_current_account_id();
+    crate::modules::platform_account_proxy::launch("zed", account.as_deref(), zed_instance::restart_default_session).await
 }
 
 #[tauri::command]

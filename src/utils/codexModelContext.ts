@@ -1,5 +1,5 @@
 import type { CodexExperimentalModelDefinition } from '../types/codex';
-import modelTemplates from '../../sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/registry/models/codex_client_models.json';
+import modelTemplates from '../../resources/codex/codex_client_models.json';
 
 /** 已知模型使用原始模板窗口；Reserve 沿用 Luna，无模板时保留调用方的原有回落。 */
 export function getCodexModelContextTemplate(modelId: string) {
@@ -7,7 +7,8 @@ export function getCodexModelContextTemplate(modelId: string) {
   const slug = model === 'gpt-reserve' ? 'gpt-5.6-luna' : model;
   const template = modelTemplates.models.find((entry) => entry.slug === slug);
   if (!template) return undefined;
-  const { context_window, max_context_window, auto_compact_token_limit } = template;
+  const { context_window, max_context_window } = template;
+  const auto_compact_token_limit = template.auto_compact_token_limit ?? deriveAutoCompactTokenLimit(context_window);
   if (!Number.isSafeInteger(context_window) || context_window <= 0 ||
       !Number.isSafeInteger(max_context_window) || max_context_window < context_window ||
       !Number.isSafeInteger(auto_compact_token_limit) || auto_compact_token_limit <= 0 ||

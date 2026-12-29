@@ -129,11 +129,15 @@ fn is_codex_local_access_config_for_api_key(config_text: &str, api_key: &str) ->
         == Some(api_key.trim())
 }
 
-fn is_cockpit_managed_local_access_config(config_text: &str) -> bool {
+pub(crate) fn is_cockpit_managed_local_access_config(config_text: &str) -> bool {
     let Ok(doc) = crate::modules::codex_config_format::read_codex_config_doc_from_str(config_text)
     else {
         return false;
     };
+    is_cockpit_managed_local_access_doc(&doc)
+}
+
+fn is_cockpit_managed_local_access_doc(doc: &Document) -> bool {
     doc.get("model_provider")
         .and_then(|item| item.as_str())
         .map(str::trim)
@@ -192,6 +196,25 @@ fn profile_base_url_matches(actual: Option<&str>, expected: &str) -> bool {
         .zip(normalize_profile_base_url_for_match(Some(expected)))
         .map(|(actual, expected)| actual == expected)
         .unwrap_or(false)
+}
+
+/// Used by the blocking profile snapshot reader. The existing service runtime
+/// owns the endpoint and key, so a manually named provider is not enough.
+pub(crate) fn bound_oauth_prediction_route_matches(
+    provider_id: &str,
+    base_url: &str,
+    bearer: &str,
+) -> bool {
+    if provider_id != CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID {
+        return false;
+    }
+    let runtime = gateway_runtime().blocking_lock();
+    runtime.collection.as_ref().is_some_and(|collection| {
+        collection.enabled
+            && normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref()).is_some()
+            && bearer == collection.api_key.trim()
+            && profile_base_url_matches(Some(base_url), &build_collection_base_url(collection))
+    })
 }
 
 fn inspect_local_access_profile_config(
@@ -382,22 +405,121 @@ fn set_provider_header_value(
     }
 }
 
+fn is_loopback_realtime_sideband_url(base: &str) -> bool {
+    url::Url::parse(base).ok().is_some_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
+}
+
 fn has_managed_realtime_sideband_override(doc: &Document) -> bool {
-    let base_url = doc
-        .get("model_providers")
+    doc.get("model_providers")
         .and_then(|item| item.get(CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID))
         .and_then(|item| item.get("base_url"))
-        .and_then(|item| item.as_str());
-    let sideband_url = doc
-        .get("experimental_realtime_ws_base_url")
-        .and_then(|item| item.as_str());
-    match (base_url, sideband_url) {
-        (Some(base), Some(sideband)) if base.trim_end_matches('/') == sideband.trim_end_matches('/') => {
-            url::Url::parse(base).ok().is_some_and(|url| {
-                matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        .and_then(|item| item.as_str())
+        .is_some_and(|base| managed_realtime_sideband_matches(doc, base))
+}
+
+fn loopback_realtime_urls_match(a: &str, b: &str) -> bool {
+    if a.trim_end_matches('/') == b.trim_end_matches('/') {
+        return true;
+    }
+    let (Ok(mut left), Ok(right)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    matches!(left.host_str(), Some("localhost" | "127.0.0.1"))
+        && matches!(right.host_str(), Some("localhost" | "127.0.0.1"))
+        && left.set_host(right.host_str()).is_ok()
+        && left.as_str().trim_end_matches('/') == right.as_str().trim_end_matches('/')
+}
+
+fn managed_realtime_sideband_matches(doc: &Document, base: &str) -> bool {
+    doc.get("experimental_realtime_webrtc_call_base_url").is_none()
+        && is_loopback_realtime_sideband_url(base)
+        && doc
+            .get("experimental_realtime_ws_base_url")
+            .and_then(|item| item.as_str())
+            .is_some_and(|sideband| loopback_realtime_urls_match(sideband, base))
+}
+
+pub(crate) fn remove_api_service_overrides_for_account_switch(profile_dir: &Path, doc: &mut Document) {
+    use crate::modules::codex_model_catalog_capabilities as catalog;
+    use crate::modules::codex_speed::{CLIENT_SERVICE_TIER_HEADER, CLIENT_SERVICE_TIER_VALUE};
+
+    if doc
+        .get("preferred_auth_method")
+        .and_then(|item| item.as_str())
+        .is_some_and(|item| item.trim().eq_ignore_ascii_case("apikey"))
+    {
+        doc.remove("preferred_auth_method");
+    }
+    let owned_discovery = catalog::remove_managed_api_service_discovery(doc);
+    let Some(provider) = doc
+        .get("model_providers")
+        .and_then(|providers| providers.get(CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID))
+        .and_then(|item| item.as_table())
+    else {
+        return;
+    };
+    let Some(base_url) = provider.get("base_url").and_then(|item| item.as_str()) else {
+        return;
+    };
+    let was_managed = is_cockpit_managed_local_access_doc(doc)
+        && is_loopback_realtime_sideband_url(base_url);
+    let legacy_base = if !was_managed
+        && doc.get("model_provider").and_then(|item| item.as_str())
+            == Some(CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID)
+        && !is_loopback_realtime_sideband_url(base_url)
+        && (owned_discovery || provider_header_value(provider, CLIENT_SERVICE_TIER_HEADER)
+            .as_ref()
+            .and_then(toml_edit::Value::as_str)
+            == Some(CLIENT_SERVICE_TIER_VALUE))
+    {
+        // Older versions could replace the provider's base before doing any cleanup.
+        // The takeover record can still identify that profile's former loopback endpoint.
+        recorded_takeover_realtime_base(profile_dir)
+    } else {
+        None
+    };
+    let previous_base = if was_managed {
+        base_url
+    } else if let Some(base) = legacy_base.as_deref() {
+        base
+    } else {
+        return;
+    };
+    let remove_catalog = api_service_catalog_matches_provider(provider, previous_base);
+    let remove_sideband = managed_realtime_sideband_matches(doc, previous_base)
+        || (was_managed && profile_has_managed_realtime_sideband(profile_dir, doc).unwrap_or(false));
+    if remove_sideband {
+        doc.remove("experimental_realtime_ws_base_url");
+    }
+    let provider = doc["model_providers"][CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID]
+        .as_table_mut()
+        .expect("checked API Service provider table");
+    if remove_catalog {
+        provider.remove("model_catalog_url");
+    }
+    if was_managed || legacy_base.is_some() {
+        provider.remove("supports_standalone_web_search");
+    }
+    if let Some(headers) = provider.get_mut("http_headers").and_then(|item| item.as_table_like_mut()) {
+        let owned_keys: Vec<_> = headers
+            .iter()
+            .filter(|(key, item)| {
+                key.eq_ignore_ascii_case(native_api::acp_local_history::PROFILE_HEADER)
+                    || (key.eq_ignore_ascii_case(CLIENT_SERVICE_TIER_HEADER)
+                        && item.as_str() == Some(CLIENT_SERVICE_TIER_VALUE))
             })
+            .map(|(key, _)| key.to_owned())
+            .collect();
+        let removed_header = !owned_keys.is_empty();
+        for key in owned_keys {
+            headers.remove(&key);
         }
-        _ => false,
+        if removed_header && headers.is_empty() {
+            provider.remove("http_headers");
+        }
     }
 }
 
@@ -412,7 +534,87 @@ pub(crate) fn has_managed_voice_gateway_config(config_text: &str) -> bool {
         && has_managed_realtime_sideband_override(&doc)
 }
 
+const LOCAL_ACCESS_CLIENT_RETRY_KEYS: [&str; 2] = ["request_max_retries", "stream_max_retries"];
+
+fn api_service_catalog_matches_provider(provider: &toml_edit::Table, base: &str) -> bool {
+    provider
+        .get("model_catalog_url")
+        .and_then(|item| item.as_str())
+        .is_some_and(|url| {
+            crate::modules::codex_model_catalog_capabilities::matches_api_service_catalog_url(
+                url, base,
+            )
+        })
+}
+
+fn provider_uses_api_service_catalog(provider: &toml_edit::Table) -> bool {
+    provider
+        .get("base_url")
+        .and_then(|item| item.as_str())
+        .is_some_and(|base| api_service_catalog_matches_provider(provider, base))
+}
+
+fn managed_local_access_client_retry_value(key: &str, _supports_websockets: bool) -> i64 {
+    match key {
+        "stream_max_retries" => 2,
+        "request_max_retries" => 1,
+        _ => 0,
+    }
+}
+
+fn is_managed_local_access_client_retry_value(provider: &toml_edit::Table, key: &str) -> bool {
+    provider
+        .get(key)
+        .and_then(|item| item.as_integer())
+        .is_some_and(|current| is_any_managed_local_access_client_retry_value(key, current))
+}
+
+fn is_any_managed_local_access_client_retry_value(key: &str, current: i64) -> bool {
+    match key {
+        "stream_max_retries" => matches!(current, 0 | 1 | 2),
+        "request_max_retries" => matches!(current, 0 | 1),
+        _ => false,
+    }
+}
+
+fn apply_local_access_client_retry_policy(
+    provider: &mut toml_edit::Table,
+    supports_websockets: bool,
+) -> bool {
+    reconcile_local_access_client_retry_policy(provider, supports_websockets)
+}
+
+/// Allow bounded client recovery on either transport. Upgrade historical
+/// Cockpit values and fill missing entries while retaining user overrides.
+fn reconcile_local_access_client_retry_policy(
+    provider: &mut toml_edit::Table,
+    supports_websockets: bool,
+) -> bool {
+    let mut changed = false;
+    for key in LOCAL_ACCESS_CLIENT_RETRY_KEYS {
+        let target = managed_local_access_client_retry_value(key, supports_websockets);
+        let should_update = match provider.get(key) {
+            None => true,
+            Some(item) => item.as_integer().is_some_and(|current| {
+                current != target && is_any_managed_local_access_client_retry_value(key, current)
+            }),
+        };
+        if should_update {
+            provider[key] = value(target);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn remove_codex_local_access_config(config_text: &str) -> Result<String, String> {
+    remove_codex_local_access_config_with_realtime_ownership(config_text, false)
+}
+
+fn remove_codex_local_access_config_with_realtime_ownership(
+    config_text: &str,
+    managed_realtime_sideband: bool,
+) -> Result<String, String> {
     if config_text.trim().is_empty() {
         return Ok(String::new());
     }
@@ -428,9 +630,10 @@ fn remove_codex_local_access_config(config_text: &str) -> Result<String, String>
         return Ok(config_text.to_string());
     }
 
-    if has_managed_realtime_sideband_override(&doc) {
+    if has_managed_realtime_sideband_override(&doc) || managed_realtime_sideband {
         doc.remove("experimental_realtime_ws_base_url");
     }
+    crate::modules::codex_model_catalog_capabilities::remove_managed_api_service_discovery(&mut doc);
     let _ = doc.remove("model_provider");
     if doc
         .get("model_catalog_json")
@@ -450,6 +653,15 @@ fn remove_codex_local_access_config(config_text: &str) -> Result<String, String>
             // keep the provider definition for history replay, but never leave
             // the temporary credential active after detaching the takeover.
             let _ = provider.remove("experimental_bearer_token");
+            let _ = provider.remove("supports_standalone_web_search");
+            if provider_uses_api_service_catalog(provider) {
+                provider.remove("model_catalog_url");
+            }
+            for key in LOCAL_ACCESS_CLIENT_RETRY_KEYS {
+                if is_managed_local_access_client_retry_value(provider, key) {
+                    let _ = provider.remove(key);
+                }
+            }
             let remove_headers = provider
                 .get_mut("http_headers")
                 .map(|headers| {
@@ -464,6 +676,8 @@ fn remove_codex_local_access_config(config_text: &str) -> Result<String, String>
                                     || key.eq_ignore_ascii_case(
                                         codex_account::CODEX_CLIENT_INSTANCE_ID_HEADER,
                                     )
+                                    || key.eq_ignore_ascii_case(native_api::acp_local_history::PROFILE_HEADER)
+                                    || key.eq_ignore_ascii_case(crate::modules::codex_speed::CLIENT_SERVICE_TIER_HEADER)
                             })
                             .map(|(key, _)| key.to_string())
                             .collect::<Vec<_>>();
@@ -482,6 +696,8 @@ fn remove_codex_local_access_config(config_text: &str) -> Result<String, String>
                                     || key.eq_ignore_ascii_case(
                                         codex_account::CODEX_CLIENT_INSTANCE_ID_HEADER,
                                     )
+                                    || key.eq_ignore_ascii_case(native_api::acp_local_history::PROFILE_HEADER)
+                                    || key.eq_ignore_ascii_case(crate::modules::codex_speed::CLIENT_SERVICE_TIER_HEADER)
                             })
                             .map(|(key, _)| key.to_string())
                             .collect::<Vec<_>>();
@@ -506,6 +722,43 @@ fn remove_codex_local_access_config(config_text: &str) -> Result<String, String>
 fn restore_config_toml_from_takeover_backup(
     current_config: Option<&str>,
     backup_config: Option<&str>,
+) -> Result<Option<String>, String> {
+    restore_config_toml_from_takeover_backup_with_realtime_ownership(
+        current_config,
+        backup_config,
+        false,
+    )
+}
+
+fn restore_profile_config_toml_from_takeover_backup(
+    profile_dir: &Path,
+    current_config: Option<&str>,
+    backup_config: Option<&str>,
+) -> Result<Option<String>, String> {
+    let managed_realtime_sideband = current_config
+        .map(crate::modules::codex_config_format::read_codex_config_doc_from_str)
+        .transpose()?
+        .map(|doc| profile_has_managed_realtime_sideband(profile_dir, &doc))
+        .transpose()?
+        .unwrap_or(false);
+    let restored = restore_config_toml_from_takeover_backup_with_realtime_ownership(
+        current_config,
+        backup_config,
+        managed_realtime_sideband,
+    )?;
+    // Old takeover backups must not resurrect the retired speed-only catalog.
+    let Some(content) = restored.as_deref() else { return Ok(None); };
+    let mut doc = crate::modules::codex_config_format::read_codex_config_doc_from_str(content)?;
+    if crate::modules::codex_model_catalog_capabilities::remove_legacy_references(profile_dir, &mut doc) {
+        return Ok(Some(crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc)));
+    }
+    Ok(restored)
+}
+
+fn restore_config_toml_from_takeover_backup_with_realtime_ownership(
+    current_config: Option<&str>,
+    backup_config: Option<&str>,
+    managed_realtime_sideband: bool,
 ) -> Result<Option<String>, String> {
     let current_config = current_config.unwrap_or_default();
     let mut current_doc = if current_config.trim().is_empty() {
@@ -542,9 +795,24 @@ fn restore_config_toml_from_takeover_backup(
         .and_then(|item| item.as_str())
         .is_some_and(is_cockpit_managed_model_catalog_name);
     if current_selected_local_access {
-        let restore_realtime_sideband = has_managed_realtime_sideband_override(&current_doc);
-        let cleaned = remove_codex_local_access_config(
+        // Restore only settings that still have our managed value. Preserve a
+        // user's custom value or deletion instead of replaying a backup.
+        let managed_retry_keys: Vec<_> = LOCAL_ACCESS_CLIENT_RETRY_KEYS.into_iter()
+            .filter(|key| current_doc.get("model_providers")
+                .and_then(|providers| providers.get(CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID))
+                .and_then(|provider| provider.as_table())
+                .is_some_and(|provider| is_managed_local_access_client_retry_value(provider, key)))
+            .collect();
+        let restore_realtime_sideband = has_managed_realtime_sideband_override(&current_doc)
+            || managed_realtime_sideband;
+        let restore_catalog_url = current_doc
+            .get("model_providers")
+            .and_then(|providers| providers.get(CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID))
+            .and_then(|item| item.as_table())
+            .is_some_and(provider_uses_api_service_catalog);
+        let cleaned = remove_codex_local_access_config_with_realtime_ownership(
             &crate::modules::codex_config_format::codex_config_doc_to_string(&mut current_doc),
+            restore_realtime_sideband,
         )?;
         current_doc = if cleaned.trim().is_empty() {
             Document::new()
@@ -581,6 +849,7 @@ fn restore_config_toml_from_takeover_backup(
             let provider = providers[CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID]
                 .as_table_mut()
                 .ok_or("config.toml 中 codex_local_access provider 不是合法表结构")?;
+            provider.remove("supports_standalone_web_search");
             for key in [
                 "name",
                 "base_url",
@@ -588,18 +857,30 @@ fn restore_config_toml_from_takeover_backup(
                 "requires_openai_auth",
                 "experimental_bearer_token",
                 "supports_websockets",
+                "supports_standalone_web_search",
             ] {
                 if let Some(item) = backup_provider.get(key) {
                     provider[key] = item.clone();
+                }
+            }
+            if restore_catalog_url {
+                if let Some(item) = backup_provider.get("model_catalog_url") {
+                    provider["model_catalog_url"] = item.clone();
                 }
             }
             for header_name in [
                 CODEX_IMAGEGEN_ACTOR_HEADER,
                 CODEX_LOCAL_ACCESS_DISABLE_HOSTED_IMAGE_GENERATION_HEADER,
                 codex_account::CODEX_CLIENT_INSTANCE_ID_HEADER,
+                crate::modules::codex_speed::CLIENT_SERVICE_TIER_HEADER,
             ] {
                 if let Some(header_value) = provider_header_value(backup_provider, header_name) {
                     set_provider_header_value(provider, header_name, header_value);
+                }
+            }
+            for key in managed_retry_keys {
+                if let Some(item) = backup_provider.get(key) {
+                    provider[key] = item.clone();
                 }
             }
         }
@@ -724,63 +1005,100 @@ fn is_codex_oauth_auth_text(auth_text: &str) -> bool {
         .is_some_and(|token| !token.trim().is_empty())
 }
 
-fn load_takeover_backups() -> Result<CodexLocalAccessTakeoverBackups, String> {
-    let path = local_access_takeover_backups_path()?;
-    if !path.exists() {
-        return Ok(CodexLocalAccessTakeoverBackups {
-            version: CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION,
-            profiles: Vec::new(),
-        });
-    }
-
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取 Codex API 服务接管备份失败: {}", e))?;
-    match serde_json::from_str::<CodexLocalAccessTakeoverBackups>(&content) {
-        Ok(mut backups) => {
-            backups.version = CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION;
-            Ok(backups)
-        }
-        Err(error) => {
-            match crate::modules::atomic_write::quarantine_file(&path, "invalid-json") {
-                Ok(Some(backup_path)) => logger::log_codex_api_warn(&format!(
-                    "Codex API 服务接管备份解析失败，已隔离: path={}, backup={}, error={}",
-                    path.display(),
-                    backup_path.display(),
-                    error
-                )),
-                Ok(None) => logger::log_codex_api_warn(&format!(
-                    "Codex API 服务接管备份解析失败，文件已不存在: path={}, error={}",
-                    path.display(),
-                    error
-                )),
-                Err(backup_error) => logger::log_codex_api_warn(&format!(
-                    "Codex API 服务接管备份解析失败且隔离失败: path={}, parse_error={}, backup_error={}",
-                    path.display(),
-                    error,
-                    backup_error
-                )),
-            }
-            Ok(CodexLocalAccessTakeoverBackups {
-                version: CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION,
-                profiles: Vec::new(),
-            })
-        }
+impl CodexLocalAccessTakeoverBackups {
+    fn profile_backup_is_uncertain(&self, profile_key: &str) -> bool {
+        self.unreadable_profiles.iter().any(|profile| {
+            profile
+                .get("profileDir")
+                .and_then(Value::as_str)
+                .map(|dir| normalize_profile_dir_key(Path::new(dir)))
+                .is_none_or(|dir| dir.is_empty() || dir == profile_key)
+        })
     }
 }
 
+fn read_takeover_backups(path: &Path) -> Result<CodexLocalAccessTakeoverBackups, String> {
+    let mut backups = CodexLocalAccessTakeoverBackups {
+        version: CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION,
+        ..Default::default()
+    };
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|metadata_error| metadata_error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(backups);
+        }
+        Err(error) => return Err(format!("读取 Codex API 服务接管备份失败: {error}")),
+    };
+    // Keep an unreadable file at its original path. A later retry must continue
+    // to distinguish unreadable backups from a file that never existed.
+    let mut file: Map<String, Value> = serde_json::from_str(&content).map_err(|error| {
+        format!(
+            "Codex API 服务接管备份无法读取，已保留原文件: path={}, line={}, column={}",
+            path.display(),
+            error.line(),
+            error.column()
+        )
+    })?;
+    let Some(Value::Array(profiles)) = file.remove("profiles") else {
+        return Err(format!(
+            "Codex API 服务接管备份缺少有效的 profiles 列表，已保留原文件: path={}",
+            path.display()
+        ));
+    };
+    for (index, profile) in profiles.into_iter().enumerate() {
+        match CodexLocalAccessProfileTakeoverBackup::deserialize(&profile) {
+            Ok(backup) if !normalize_profile_dir_key(Path::new(&backup.profile_dir)).is_empty() => {
+                backups.profiles.push(backup);
+            }
+            _ => {
+                logger::log_codex_api_warn(&format!(
+                    "Codex API 服务接管备份条目无法读取，已保留原条目: path={}, index={index}",
+                    path.display()
+                ));
+                backups.unreadable_profiles.push(profile);
+            }
+        }
+    }
+    Ok(backups)
+}
+
+fn load_takeover_backups() -> Result<CodexLocalAccessTakeoverBackups, String> {
+    read_takeover_backups(&local_access_takeover_backups_path()?)
+}
+
 fn save_takeover_backups(backups: &CodexLocalAccessTakeoverBackups) -> Result<(), String> {
-    let path = local_access_takeover_backups_path()?;
-    if backups.profiles.is_empty() {
+    write_takeover_backups(&local_access_takeover_backups_path()?, backups)
+}
+
+fn write_takeover_backups(
+    path: &Path,
+    backups: &CodexLocalAccessTakeoverBackups,
+) -> Result<(), String> {
+    if backups.profiles.is_empty() && backups.unreadable_profiles.is_empty() {
         if path.exists() {
-            std::fs::remove_file(&path)
+            std::fs::remove_file(path)
                 .map_err(|e| format!("删除 Codex API 服务接管备份失败: {}", e))?;
         }
         return Ok(());
     }
 
-    let content = serde_json::to_string_pretty(backups)
-        .map_err(|e| format!("序列化 Codex API 服务接管备份失败: {}", e))?;
-    write_string_atomic(&path, &content)
+    let mut profiles = backups
+        .profiles
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("序列化 Codex API 服务接管备份条目失败: {e}"))?;
+    profiles.extend(backups.unreadable_profiles.iter().cloned());
+    let content = serde_json::to_string_pretty(&serde_json::json!({
+        "version": backups.version,
+        "profiles": profiles,
+    }))
+    .map_err(|e| format!("序列化 Codex API 服务接管备份失败: {}", e))?;
+    write_string_atomic(path, &content)
         .map_err(|e| format!("写入 Codex API 服务接管备份失败: {}", e))
 }
 
@@ -792,6 +1110,9 @@ fn save_profile_takeover_backup(profile_dir: &Path, api_key: &str) -> Result<(),
 
     let config_toml = read_optional_profile_file(&profile_config_path(profile_dir))?;
     let mut backups = load_takeover_backups()?;
+    if backups.profile_backup_is_uncertain(&profile_key) {
+        return Err("Codex API 服务接管备份条目无法读取，已保留现有凭据".to_string());
+    }
     let existing_backup = backups
         .profiles
         .iter_mut()
@@ -921,7 +1242,8 @@ fn restore_profile_takeover_backup(
         return Ok(false);
     }
 
-    let restored_config = restore_config_toml_from_takeover_backup(
+    let restored_config = restore_profile_config_toml_from_takeover_backup(
+        &profile_dir,
         current_config.as_deref(),
         backup.config_toml.as_deref(),
     )?;
@@ -947,6 +1269,18 @@ fn cleanup_profile_takeover_without_backup(
     api_key: &str,
     allow_rotated_managed_key: bool,
 ) -> Result<bool, String> {
+    let backups = load_takeover_backups()?;
+    if backups.profile_backup_is_uncertain(&normalize_profile_dir_key(profile_dir)) {
+        return Ok(false);
+    }
+    cleanup_profile_takeover_with_confirmed_no_backup(profile_dir, api_key, allow_rotated_managed_key)
+}
+
+fn cleanup_profile_takeover_with_confirmed_no_backup(
+    profile_dir: &Path,
+    api_key: &str,
+    allow_rotated_managed_key: bool,
+) -> Result<bool, String> {
     let config_path = profile_config_path(profile_dir);
     let auth_path = profile_auth_path(profile_dir);
     let mut changed = false;
@@ -964,7 +1298,11 @@ fn cleanup_profile_takeover_without_backup(
             || (allow_rotated_managed_key && is_cockpit_managed_local_access_config(&config_text))
         {
             managed = true;
-            let cleaned = remove_codex_local_access_config(&config_text)?;
+            let doc = crate::modules::codex_config_format::read_codex_config_doc_from_str(&config_text)?;
+            let managed_realtime_sideband = profile_has_managed_realtime_sideband(profile_dir, &doc)?;
+            let cleaned = remove_codex_local_access_config_with_realtime_ownership(
+                &config_text, managed_realtime_sideband,
+            )?;
             let cleaned_content = if cleaned.trim().is_empty() {
                 None
             } else {
@@ -1002,11 +1340,22 @@ fn restore_takeover_profiles_after_disable_checked(
     collection: &CodexLocalAccessCollection,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    restore_takeover_profiles_after_disable_with_projects(collection, check, false).map(|_| ())
+}
+
+fn restore_takeover_profiles_after_disable_with_projects(
+    collection: &CodexLocalAccessCollection,
+    check: impl Fn() -> Result<(), String>,
+    prepare_projects: bool,
+) -> Result<bool, String> {
     check()?;
-    let backups = load_takeover_backups()?;
+    let mut backups = load_takeover_backups()?;
     let default_profile = codex_account::get_codex_home();
     let default_key = normalize_profile_dir_key(&default_profile);
     let protect_default_profile = account::is_dev_profile();
+    if !protect_default_profile && !collection.enabled {
+        wsl::restore();
+    }
     let mut target_profiles = collect_local_access_profile_takeover_dirs()
         .into_iter()
         .map(|profile_dir| (normalize_profile_dir_key(&profile_dir), profile_dir))
@@ -1029,10 +1378,12 @@ fn restore_takeover_profiles_after_disable_checked(
     }
 
     let mut restored_count = 0usize;
-    let mut restored_profiles = HashSet::new();
+    let mut project_state_deferred = false;
+    let mut profiles_with_backups = HashSet::new();
     let mut remaining_backups = Vec::new();
-    for backup in backups.profiles {
+    for backup in std::mem::take(&mut backups.profiles) {
         check()?;
+        profiles_with_backups.insert(backup.profile_dir.clone());
         if protect_default_profile && backup.profile_dir == default_key {
             remaining_backups.push(backup);
             continue;
@@ -1043,30 +1394,52 @@ fn restore_takeover_profiles_after_disable_checked(
             remaining_backups.push(backup);
             continue;
         }
+        let profile = &target_profiles[&backup.profile_dir];
+        let is_default = backup.profile_dir == default_key;
+        // The explicit command already holds the default profile lease.
+        let _lease = if prepare_projects && !is_default {
+            Some(codex_account::try_acquire_profile_mutation_lease(profile, "api-service-disable")?)
+        } else {
+            None
+        };
         if restore_profile_takeover_backup(&backup, &collection.api_key, true)? {
+            if prepare_projects {
+                let instance_id = if is_default {
+                    crate::modules::codex_instance::CODEX_DEFAULT_INSTANCE_ID
+                } else {
+                    &backup.profile_dir
+                };
+                if let Err(error) = crate::modules::codex_session_visibility::prepare_desktop_project_state_after_switch(instance_id, profile) {
+                    project_state_deferred = true;
+                    logger::log_codex_api_warn(&format!(
+                        "API 服务已恢复实例凭据，项目状态准备推迟: instance_id={instance_id}, error={error}"
+                    ));
+                }
+            }
             restored_count += 1;
-            restored_profiles.insert(backup.profile_dir);
         } else {
             remaining_backups.push(backup);
         }
     }
 
     check()?;
-    save_takeover_backups(&CodexLocalAccessTakeoverBackups {
-        version: CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION,
-        profiles: remaining_backups,
-    })?;
+    backups.profiles = remaining_backups;
+    if restored_count > 0 {
+        save_takeover_backups(&backups)?;
+    }
 
     let mut cleaned_without_backup = 0usize;
     for (profile_key, profile_dir) in target_profiles {
         check()?;
-        if restored_profiles.contains(&profile_key) {
+        if profiles_with_backups.contains(&profile_key)
+            || backups.profile_backup_is_uncertain(&profile_key)
+        {
             continue;
         }
         if !profile_still_owned_for_collection(&profile_dir, collection)? {
             continue;
         }
-        if cleanup_profile_takeover_without_backup(&profile_dir, &collection.api_key, true)? {
+        if cleanup_profile_takeover_with_confirmed_no_backup(&profile_dir, &collection.api_key, true)? {
             cleaned_without_backup += 1;
         }
     }
@@ -1078,5 +1451,61 @@ fn restore_takeover_profiles_after_disable_checked(
         ));
     }
 
-    Ok(())
+    Ok(project_state_deferred)
+}
+
+
+#[cfg(test)]
+mod api_service_detach_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn detach_drops_only_the_managed_dynamic_catalog_url() {
+        let active = r#"
+model_provider = "codex_local_access"
+
+[model_providers.codex_local_access]
+base_url = "http://127.0.0.1:4714/v1"
+model_catalog_url = "http://localhost:4714/v1/models"
+"#;
+        let detached = remove_codex_local_access_config(active).unwrap();
+        let doc = detached.parse::<Document>().unwrap();
+        assert!(doc["model_providers"]["codex_local_access"]
+            .get("model_catalog_url")
+            .is_none());
+
+        let custom = active.replace("localhost:4714", "localhost:9933");
+        let detached = remove_codex_local_access_config(&custom).unwrap();
+        let doc = detached.parse::<Document>().unwrap();
+        assert_eq!(
+            doc["model_providers"]["codex_local_access"]["model_catalog_url"].as_str(),
+            Some("http://localhost:9933/v1/models")
+        );
+    }
+
+    #[test]
+    fn detach_restores_the_previous_catalog_url_from_backup() {
+        let active = r#"
+model_provider = "codex_local_access"
+
+[model_providers.codex_local_access]
+base_url = "http://127.0.0.1:4714/v1"
+model_catalog_url = "http://127.0.0.1:4714/v1/models"
+"#;
+        let backup = r#"
+model_provider = "codex_local_access"
+
+[model_providers.codex_local_access]
+base_url = "https://relay.example.test/v1"
+model_catalog_url = "https://relay.example.test/codex-models"
+"#;
+        let restored = restore_config_toml_from_takeover_backup(Some(active), Some(backup))
+            .unwrap()
+            .unwrap();
+        let doc = restored.parse::<Document>().unwrap();
+        assert_eq!(
+            doc["model_providers"]["codex_local_access"]["model_catalog_url"].as_str(),
+            Some("https://relay.example.test/codex-models")
+        );
+    }
 }

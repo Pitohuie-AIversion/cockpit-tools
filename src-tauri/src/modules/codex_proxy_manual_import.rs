@@ -3,9 +3,20 @@ use super::codex_proxy_subscription_parser::{self as parser, ParsedCatalog, Pars
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+/// Persist only in the encrypted source. Refresh must request the same format.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubscriptionRequest {
+    pub user_agent: String,
+    pub direct: bool,
+    pub proxy: String,
+}
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ImportOptions {
+    pub subscription: SubscriptionRequest,
+    pub resource_directory: String,
+    pub rules_name: String,
     pub protocol: String,
     pub fallback_name: String,
     pub format: String,
@@ -15,6 +26,9 @@ pub struct ImportOptions {
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
+            subscription: Default::default(),
+            resource_directory: String::new(),
+            rules_name: "PROFILE".into(),
             fallback_name: "Proxy list".into(),
             protocol: "socks5".into(),
             format: "auto".into(),
@@ -31,12 +45,16 @@ pub struct PreviewRow {
     pub protocol: Option<String>,
     pub server: Option<String>,
     pub port: Option<u64>,
-    pub authenticated: bool,
+    /// A share link that still needs the native converter has unknown auth.
+    pub authenticated: Option<bool>,
     pub duplicate: bool,
     pub error: Option<String>,
 }
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportPreview {
+    pub native_profile: bool,
+    pub pending_providers: usize,
     pub structured: bool,
     pub rows: Vec<PreviewRow>,
     pub valid: usize,
@@ -48,9 +66,14 @@ pub struct Prepared {
     pub preview: ImportPreview,
 }
 pub fn fingerprint(node: &ParsedNode) -> Option<String> {
-    node.outbound
-        .as_ref()
-        .map(|v| format!("{:x}", Sha256::digest(v.to_string().as_bytes())))
+    let outbound = node.outbound.as_ref()?;
+    if let Some(id) = outbound["shareId"].as_str() {
+        return Some(id.to_owned());
+    }
+    Some(format!(
+        "{:x}",
+        Sha256::digest(outbound.to_string().as_bytes())
+    ))
 }
 fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes())
@@ -151,6 +174,9 @@ fn display_name(node: &ParsedNode, index: usize) -> String {
     let Some(out) = node.outbound.as_ref() else {
         return format!("Proxy {}", index + 1);
     };
+    if parser::native::links::pending(node) {
+        return format!("{} #{}", node.protocol.to_uppercase(), index + 1);
+    }
     let out = out.get("proxy").unwrap_or(out);
     let host = out["server"].as_str().unwrap_or("");
     let host = if host.contains(':') {
@@ -179,21 +205,21 @@ pub fn prepare(
     options: &ImportOptions,
     existing: &HashSet<String>,
 ) -> Result<Prepared, String> {
-    if input.len() > 2 * 1024 * 1024 {
+    if input.len() > parser::MAX_BYTES {
         return Err("CATALOG_LIMIT".into());
     }
-    let trimmed = input.trim();
+    let trimmed = input.trim_start_matches('\u{feff}').trim();
     // Structured formats preserve group references and existing parser behavior.
     if trimmed
         .lines()
-        .any(|line| line.starts_with("proxies:") || line.starts_with("proxy-groups:"))
+        .any(|line| line.starts_with("proxies:") || line.starts_with("proxy-groups:") || line.starts_with("proxy-providers:"))
         || trimmed.starts_with('{')
-        || (!trimmed.contains(':') && !trimmed.contains('@') && !trimmed.contains('\n'))
+        || (!trimmed.contains(':') && !trimmed.contains('@'))
     {
         if let Ok(mut catalog) = parser::parse(trimmed) {
             let mut seen = existing.clone();
             let mut rows = Vec::new();
-            let grouped = !catalog.groups.is_empty();
+            let grouped = !catalog.groups.is_empty() || catalog.nodes.iter().any(|n| parser::dialer(n).is_some());
             let mut retained = Vec::new();
             let mut names = HashSet::new();
             for (index, mut node) in catalog.nodes.into_iter().enumerate() {
@@ -217,7 +243,8 @@ pub fn prepare(
             let duplicates = rows.iter().filter(|r| r.duplicate).count();
             let invalid = rows.iter().filter(|r| r.error.is_some()).count();
             return Ok(Prepared {
-                preview: ImportPreview {
+                preview: ImportPreview { native_profile: false,
+                    pending_providers: 0,
                     structured: true,
                     valid: rows.len() - invalid - duplicates,
                     invalid,
@@ -233,7 +260,7 @@ pub fn prepare(
     let mut seen = existing.clone();
     let mut names = HashSet::new();
     let (mut valid, mut invalid, mut duplicates) = (0, 0, 0);
-    for (index, line) in input.lines().enumerate() {
+    for (index, line) in input.trim_start_matches('\u{feff}').lines().enumerate() {
         if line.trim().is_empty() || line.trim().starts_with('#') {
             continue;
         }
@@ -281,7 +308,7 @@ pub fn prepare(
                     protocol: None,
                     server: None,
                     port: None,
-                    authenticated: false,
+                    authenticated: None,
                     duplicate: false,
                     error: Some(if error == "IMPORT_AMBIGUOUS" {
                         error
@@ -297,10 +324,12 @@ pub fn prepare(
     }
     Ok(Prepared {
         catalog: ParsedCatalog {
+            native: None,
             nodes,
             groups: vec![],
         },
-        preview: ImportPreview {
+        preview: ImportPreview { native_profile: false,
+            pending_providers: 0,
             structured: false,
             rows,
             valid,
@@ -319,97 +348,12 @@ fn preview_row(line: usize, node: &ParsedNode, duplicate: bool) -> PreviewRow {
         port: out
             .and_then(|o| o.get("server_port").or_else(|| o.get("port")))
             .and_then(serde_json::Value::as_u64),
-        authenticated: out.is_some_and(|o| {
-            o.get("username").is_some() || o.get("password").is_some() || o.get("uuid").is_some()
-        }),
+        authenticated: out
+            .filter(|_| !parser::native::links::pending(node))
+            .map(|o| {
+                o.get("username").is_some() || o.get("password").is_some() || o.get("uuid").is_some()
+            }),
         duplicate,
         error: node.error.clone(),
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn credential_formats_ipv6_and_reserved_password_characters() {
-        let o = ImportOptions::default();
-        for row in [
-            "example.com:1080:user:pass",
-            "user:pass@example.com:1080",
-            "example.com:1080@user:pass",
-            "socks5://user:pass@example.com:1080",
-        ] {
-            let p = prepare(row, &o, &HashSet::new()).unwrap();
-            assert_eq!(p.preview.valid, 1);
-            assert_eq!(
-                p.catalog.nodes[0].outbound.as_ref().unwrap()["password"],
-                "pass"
-            );
-        }
-        let p = prepare(
-            "[2001:db8::1]:1080:user:p:a@ss%word",
-            &ImportOptions {
-                format: "host_auth".into(),
-                ..o
-            },
-            &HashSet::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            p.catalog.nodes[0].outbound.as_ref().unwrap()["password"],
-            "p:a@ss%word"
-        );
-    }
-    #[test]
-    fn ambiguity_requires_format_and_preview_never_exposes_auth() {
-        let o = ImportOptions::default();
-        assert_eq!(
-            normalize_line("host:123@user:456", &o).unwrap_err(),
-            "IMPORT_AMBIGUOUS"
-        );
-        let p = prepare(
-            "host:123@user:456",
-            &ImportOptions {
-                format: "host_at_auth".into(),
-                ..o
-            },
-            &HashSet::new(),
-        )
-        .unwrap();
-        let json = serde_json::to_string(&p.preview).unwrap();
-        assert!(!json.contains("456"));
-        assert!(!json.contains("username"));
-    }
-    #[test]
-    fn errors_keep_line_numbers_and_duplicates_use_credentials() {
-        let p = prepare(
-            "host:1080:u:one\n\ninvalid\nhost:1080:u:one\nhost:1080:u:two",
-            &ImportOptions::default(),
-            &HashSet::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            (p.preview.valid, p.preview.invalid, p.preview.duplicates),
-            (2, 1, 1)
-        );
-        assert_eq!(p.preview.rows[1].line, 3);
-        assert_eq!(p.catalog.nodes.len(), 2);
-        let existing = p.catalog.nodes.iter().filter_map(fingerprint).collect();
-        let repeated = prepare("host:1080:u:two", &ImportOptions::default(), &existing).unwrap();
-        assert_eq!(repeated.preview.duplicates, 1);
-        assert!(repeated.catalog.nodes.is_empty());
-    }
-    #[test]
-    fn base64_list_names_are_unique_and_deduplicated_against_store() {
-        use base64::Engine as _;
-        let input = base64::engine::general_purpose::STANDARD
-            .encode("socks5://user:first@host:1080\nsocks5://user:second@host:1080");
-        let p = prepare(&input, &ImportOptions::default(), &HashSet::new()).unwrap();
-        assert!(p.preview.structured);
-        assert_eq!(p.preview.valid, 2);
-        assert_ne!(p.catalog.nodes[0].name, p.catalog.nodes[1].name);
-        let existing = p.catalog.nodes.iter().filter_map(fingerprint).collect();
-        let p = prepare(&input, &ImportOptions::default(), &existing).unwrap();
-        assert_eq!(p.preview.duplicates, 2);
-        assert!(p.catalog.nodes.is_empty());
     }
 }

@@ -1,23 +1,18 @@
+import { accountExporter } from './accountExport';
+import { withCliLaunchPath } from '../utils/cliLaunchPath';
 import { invoke } from '@tauri-apps/api/core';
+import { withClaudeProfileErrors } from './claudeProfileErrors';
 import type {
   ClaudeAccount,
   ClaudeDesktopGatewayConnectionMode,
   ClaudeDesktopGatewayModelMapping,
   ClaudeDesktopGatewayModelsResult,
   ClaudeDesktopLoginStartResponse,
-  ClaudeOAuthStartResponse,
 } from '../types/claude';
 
 type ClaudeDesktopLoginStartResponseRaw = Partial<ClaudeDesktopLoginStartResponse> & {
   login_id?: string;
   user_data_dir?: string;
-  expires_in?: number;
-  interval_seconds?: number;
-};
-
-type ClaudeOAuthStartResponseRaw = Partial<ClaudeOAuthStartResponse> & {
-  login_id?: string;
-  verification_uri?: string;
   expires_in?: number;
   interval_seconds?: number;
 };
@@ -49,24 +44,6 @@ function normalizeClaudeDesktopLoginStartResponse(
   };
 }
 
-function normalizeClaudeOAuthStartResponse(raw: ClaudeOAuthStartResponseRaw): ClaudeOAuthStartResponse {
-  const loginId = raw.loginId ?? raw.login_id ?? '';
-  const verificationUri = raw.verificationUri ?? raw.verification_uri ?? '';
-  const expiresIn = Number(raw.expiresIn ?? raw.expires_in ?? 0);
-  const intervalSeconds = Number(raw.intervalSeconds ?? raw.interval_seconds ?? 0);
-
-  if (!loginId || !verificationUri) {
-    throw new Error('Claude OAuth start 响应缺少关键字段');
-  }
-
-  return {
-    loginId,
-    verificationUri,
-    expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 600,
-    intervalSeconds: Number.isFinite(intervalSeconds) && intervalSeconds > 0 ? intervalSeconds : 1,
-  };
-}
-
 export async function listClaudeAccounts(): Promise<ClaudeAccount[]> {
   return await invoke('list_claude_accounts');
 }
@@ -91,8 +68,19 @@ export async function getClaudeDesktopLoginComponentStorage(): Promise<{ sizeByt
   return { sizeBytes: Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : 0 };
 }
 
-export async function importClaudeFromJson(jsonContent: string): Promise<ClaudeAccount[]> {
+export interface ClaudeJsonImportResult {
+  imported: ClaudeAccount[];
+  failed: Array<{ index: number; error: string }>;
+}
+
+export async function importClaudeFromJsonWithResults(jsonContent: string): Promise<ClaudeJsonImportResult> {
   return await invoke('import_claude_from_json', { jsonContent });
+}
+
+export async function importClaudeFromJson(jsonContent: string): Promise<ClaudeAccount[]> {
+  const { imported, failed } = await importClaudeFromJsonWithResults(jsonContent);
+  if (!imported.length && failed.length) throw new Error(failed[0].error);
+  return imported;
 }
 
 export async function importClaudeApiKey(
@@ -203,6 +191,16 @@ export async function importClaudeCliFromLocal(): Promise<ClaudeAccount> {
   return await invoke('import_claude_cli_from_local');
 }
 
+export interface ClaudeLoginIpReport {
+  ip: string;
+  country: string;
+  checkedAt: number;
+}
+
+export function checkClaudeLoginIp(): Promise<ClaudeLoginIpReport> {
+  return invoke('claude_login_ip');
+}
+
 export async function claudeDesktopLoginStart(progressId?: string): Promise<ClaudeDesktopLoginStartResponse> {
   const raw = await invoke<ClaudeDesktopLoginStartResponseRaw>('claude_desktop_login_start', {
     progressId: progressId || null,
@@ -224,35 +222,15 @@ export async function claudeDesktopLoginCancel(loginId?: string): Promise<void> 
   return await invoke('claude_desktop_login_cancel', { loginId: loginId ?? null });
 }
 
-export async function claudeOauthLoginStart(): Promise<ClaudeOAuthStartResponse> {
-  const raw = await invoke<ClaudeOAuthStartResponseRaw>('claude_oauth_login_start');
-  return normalizeClaudeOAuthStartResponse(raw);
+export function openClaudeCliLogin(): Promise<void> {
+  return withCliLaunchPath('claude_cli', () => invoke('claude_cli_login_open'));
 }
 
-export async function claudeOauthLoginPrepare(): Promise<ClaudeOAuthStartResponse> {
-  const raw = await invoke<ClaudeOAuthStartResponseRaw>('claude_oauth_login_prepare');
-  return normalizeClaudeOAuthStartResponse(raw);
+export function getClaudeCliLoginStatus(): Promise<boolean> {
+  return withCliLaunchPath('claude_cli', () => invoke('claude_cli_login_status'));
 }
 
-export async function claudeOauthLoginComplete(
-  loginId: string,
-  callbackOrCode: string,
-  emailHint?: string,
-): Promise<ClaudeAccount> {
-  return await invoke('claude_oauth_login_complete', {
-    loginId,
-    callbackOrCode,
-    emailHint: emailHint?.trim() || null,
-  });
-}
-
-export async function claudeOauthLoginCancel(loginId?: string): Promise<void> {
-  return await invoke('claude_oauth_login_cancel', { loginId: loginId ?? null });
-}
-
-export async function exportClaudeAccounts(accountIds: string[]): Promise<string> {
-  return await invoke('export_claude_accounts', { accountIds });
-}
+export const exportClaudeAccounts = accountExporter('export_claude_accounts');
 
 export async function refreshClaudeQuota(accountId: string): Promise<ClaudeAccount> {
   return await invoke('refresh_claude_quota', { accountId });
@@ -298,17 +276,21 @@ export async function getClaudeAccountsIndexPath(): Promise<string> {
 }
 
 export async function switchClaudeAccount(accountId: string): Promise<string> {
-  return await invoke('switch_claude_account', { accountId });
+  return await withClaudeProfileErrors(() => invoke('switch_claude_account', { accountId }));
+}
+
+export async function applyClaudeCliAccountToUserConfig(accountId: string): Promise<void> {
+  return invoke('claude_apply_cli_account_to_user_config', { accountId });
 }
 
 export async function getClaudeCliLaunchCommand(
   accountId: string,
   workingDir: string,
 ): Promise<ClaudeCliLaunchInfo> {
-  return await invoke('claude_get_cli_launch_command', {
+  return withCliLaunchPath('claude_cli', () => invoke('claude_get_cli_launch_command', {
     accountId,
     workingDir,
-  });
+  }));
 }
 
 export async function executeClaudeCliLaunchCommand(
@@ -316,11 +298,11 @@ export async function executeClaudeCliLaunchCommand(
   workingDir: string,
   terminal?: string,
 ): Promise<string> {
-  return await invoke('claude_execute_cli_launch_command', {
+  return withCliLaunchPath('claude_cli', () => invoke('claude_execute_cli_launch_command', {
     accountId,
     workingDir,
     terminal: terminal?.trim() || null,
-  });
+  }));
 }
 
 export async function launchClaudeCli(
@@ -328,9 +310,9 @@ export async function launchClaudeCli(
   workingDir: string,
   terminal?: string,
 ): Promise<string> {
-  return await invoke('claude_launch_cli', {
+  return withCliLaunchPath('claude_cli', () => invoke('claude_launch_cli', {
     accountId,
     workingDir,
     terminal: terminal?.trim() || null,
-  });
+  }));
 }

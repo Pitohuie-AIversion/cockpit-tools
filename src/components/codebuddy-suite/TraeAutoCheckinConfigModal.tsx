@@ -1,5 +1,7 @@
-import { useState, useEffect } from 'react';
+import { AutoCheckinLogHeader } from './AutoCheckinLogHeader';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { LOCAL_HISTORY_TIMEOUT, useLocalHistory } from '../../hooks/useLocalHistory';
 import {
   X,
   Clock,
@@ -8,26 +10,28 @@ import {
   History,
   Trash2,
   Play,
-  CheckCircle,
-  XCircle,
   Loader2,
-  ChevronDown,
-  ChevronUp,
 } from 'lucide-react';
-import { useEscClose } from '../../hooks/useEscClose';
+import { useEscCloseTopmost } from '../../hooks/useEscClose';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 import {
   TraeAutoCheckinConfig,
-  TraeAutoCheckinLogRecord,
   parseTimeToMinutes,
-  getTraeAutoCheckinLogs,
-  clearTraeAutoCheckinLogs,
+  getTraeAutoCheckinLogsAsync,
+  clearTraeAutoCheckinLogsAsync,
   runTraeAutoCheckinCycleIfNeeded,
   TRAE_AUTO_CHECKIN_LOGS_CHANGED_EVENT,
 } from '../../services/traeAutoCheckinService';
+import { Switch } from '../ui/Switch';
+import {
+  isPrivacyModeEnabledByDefault,
+  maskSensitiveValue,
+  PRIVACY_MODE_CHANGED_EVENT,
+} from '../../utils/privacy';
 
 interface TraeAutoCheckinConfigModalProps {
   config: TraeAutoCheckinConfig;
-  onSave: (newConfig: TraeAutoCheckinConfig) => void;
+  onSave: (newConfig: TraeAutoCheckinConfig) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -37,7 +41,9 @@ export function TraeAutoCheckinConfigModal({
   onClose,
 }: TraeAutoCheckinConfigModalProps) {
   const { t } = useTranslation();
-  useEscClose(true, onClose);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEscCloseTopmost(true, onClose, dialogRef);
+  useModalFocusTrap(dialogRef, true);
 
   const [activeTab, setActiveTab] = useState<'settings' | 'history'>('settings');
   const [enabled, setEnabled] = useState(config.enabled);
@@ -45,265 +51,330 @@ export function TraeAutoCheckinConfigModal({
   const [endTime, setEndTime] = useState(config.endTime || '12:00');
   const [error, setError] = useState<string | null>(null);
 
-  const [logs, setLogs] = useState<TraeAutoCheckinLogRecord[]>(() =>
-    getTraeAutoCheckinLogs(),
-  );
+  const {
+    records: logs, loading: logsLoading, error: logsError, migrationPending, refresh: refreshLogs, cleared: clearVisibleLogs,
+  } = useLocalHistory(getTraeAutoCheckinLogsAsync, TRAE_AUTO_CHECKIN_LOGS_CHANGED_EVENT);
+  const [saving, setSaving] = useState(false);
+  const [privacyMode, setPrivacyMode] = useState(isPrivacyModeEnabledByDefault);
+
+  useEffect(() => {
+    const syncPrivacy = () => setPrivacyMode(isPrivacyModeEnabledByDefault());
+    window.addEventListener(PRIVACY_MODE_CHANGED_EVENT, syncPrivacy);
+    return () => window.removeEventListener(PRIVACY_MODE_CHANGED_EVENT, syncPrivacy);
+  }, []);
   const [manualTesting, setManualTesting] = useState(false);
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
 
-  useEffect(() => {
-    const handleLogsChange = () => {
-      setLogs(getTraeAutoCheckinLogs());
-    };
-    window.addEventListener(TRAE_AUTO_CHECKIN_LOGS_CHANGED_EVENT, handleLogsChange);
-    return () => {
-      window.removeEventListener(TRAE_AUTO_CHECKIN_LOGS_CHANGED_EVENT, handleLogsChange);
-    };
-  }, []);
+  const handleSave = async () => {
+    const startMin = parseTimeToMinutes(startTime);
+    const endMin = parseTimeToMinutes(endTime);
 
-  const handleSave = () => {
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)) {
-      setError(t('workbuddy.autoCheckin.error.invalidTime', '开始时间格式错误'));
+    if (startMin > endMin) {
+      setError(t('workbuddy.checkin.timeRangeError', '开始时间不能晚于结束时间'));
       return;
     }
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)) {
-      setError(t('workbuddy.autoCheckin.error.invalidTime', '结束时间格式错误'));
-      return;
-    }
-    const startMinutes = parseTimeToMinutes(startTime);
-    const endMinutes = parseTimeToMinutes(endTime);
-    if (endMinutes < startMinutes) {
-      setError(t('workbuddy.autoCheckin.error.endBeforeStart', '结束时间不能早于开始时间'));
-      return;
-    }
+
+    setSaving(true);
     setError(null);
-    onSave({ enabled, startTime, endTime });
+    try {
+      await onSave({
+        ...config,
+        enabled,
+        startTime,
+        endTime,
+        accountSchedules: undefined,
+      });
+      onClose();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(
+        t('common.shared.checkin.saveFailed', '自动签到设置保存失败：{{message}}', { message }),
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleManualTest = async () => {
     setManualTesting(true);
+    setError(null);
     try {
-      await runTraeAutoCheckinCycleIfNeeded(true);
+      const result = await runTraeAutoCheckinCycleIfNeeded(true);
+      refreshLogs();
+      if (result === 'retry') {
+        setError(
+          t(
+            'common.shared.checkin.manualTestPartialFailure',
+            '部分账号签到失败，请查看记录；后台稍后会自动重试。',
+          ),
+        );
+      } else if (result === 'waiting') {
+        setError(
+          t('common.shared.checkin.manualTestAlreadyRunning', '自动签到任务正在执行，请稍后查看记录。'),
+        );
+      }
+    } catch (err) {
+      console.warn('[TraeAutoCheckin] 手动测试自动签到异常:', err);
+      const message = err instanceof Error ? err.message : String(err);
+      setError(
+        t('common.shared.checkin.manualTestFailed', '测试执行失败：{{message}}', { message }),
+      );
     } finally {
       setManualTesting(false);
     }
   };
 
-  const toggleLogExpand = (logId: string) => {
+  const handleClearLogs = async () => {
+    setError(null);
+    try {
+      await clearTraeAutoCheckinLogsAsync();
+      clearVisibleLogs();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(t('common.shared.checkin.clearLogsFailed', '清空签到记录失败：{{message}}', { message }));
+    }
+  };
+
+  const toggleExpand = (logId: string) => {
     setExpandedLogIds((prev) => ({
       ...prev,
       [logId]: !prev[logId],
     }));
   };
 
-  const statusIcon = (status: string) => {
-    switch (status) {
-      case 'success':
-        return <CheckCircle size={14} className="checkin-status-success" />;
-      case 'already_checked':
-        return <CheckCircle size={14} className="checkin-status-already" />;
-      case 'failed':
-        return <XCircle size={14} className="checkin-status-failed" />;
-      default:
-        return null;
-    }
-  };
-
-  const statusText = (status: string) => {
-    switch (status) {
-      case 'success':
-        return t('workbuddy.checkin.success', '成功');
-      case 'already_checked':
-        return t('workbuddy.checkin.alreadyChecked', '已签到');
-      case 'failed':
-        return t('workbuddy.checkin.failed', '失败');
-      case 'inactive':
-        return t('workbuddy.checkin.inactive', '不可用');
-      default:
-        return status;
-    }
-  };
-
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '580px' }}>
-        <div className="modal-header">
-          <h2>
-            <Settings size={18} />
-            {t('trae.autoCheckin.title', 'TRAE SOLO CN 自动签到设置')}
-          </h2>
-          <button className="modal-close" onClick={onClose}>
+    <div className="modal-overlay auto-checkin-config-overlay">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('common.shared.checkin.tabSettings')}
+        tabIndex={-1}
+        className="modal-content auto-checkin-config-modal"
+      >
+        <div className="modal-header auto-checkin-modal-header">
+          <div className="auto-checkin-tabs-nav">
+            <button
+              className={`auto-checkin-tab-item ${activeTab === 'settings' ? 'active' : ''}`}
+              aria-current={activeTab === 'settings' ? 'page' : undefined}
+              onClick={() => setActiveTab('settings')}
+            >
+              <Settings size={14} />
+              {t('common.shared.checkin.tabSettings', '自动签到设置')}
+            </button>
+            <button
+              className={`auto-checkin-tab-item ${activeTab === 'history' ? 'active' : ''}`}
+              aria-current={activeTab === 'history' ? 'page' : undefined}
+              onClick={() => setActiveTab('history')}
+            >
+              <History size={14} />
+              {t('common.shared.checkin.tabHistory', '自动签到记录')}
+              {logs.length > 0 && <span className="tab-count-badge">{logs.length}</span>}
+            </button>
+          </div>
+
+          <button aria-label={t('common.close')} className="modal-close" onClick={onClose}>
             <X size={18} />
           </button>
         </div>
 
-        <div className="modal-tabs">
-          <button
-            className={`modal-tab ${activeTab === 'settings' ? 'active' : ''}`}
-            onClick={() => setActiveTab('settings')}
-          >
-            <Settings size={14} />
-            {t('workbuddy.autoCheckin.settings', '设置')}
-          </button>
-          <button
-            className={`modal-tab ${activeTab === 'history' ? 'active' : ''}`}
-            onClick={() => setActiveTab('history')}
-          >
-            <History size={14} />
-            {t('workbuddy.autoCheckin.history', '历史记录')}
-          </button>
-        </div>
+        <div className="modal-body auto-checkin-config-body">
+          {activeTab === 'settings' ? (
+            <>
+              <div className="config-form-item toggle-item">
+                <div className="toggle-label">
+                  <span className="label-title">
+                    {t('workbuddy.checkin.enableAutoCheckin', '开启自动签到')}
+                  </span>
+                  <span className="label-desc">
+                    {t(
+                      'workbuddy.checkin.enableAutoCheckinDesc',
+                      '每天在指定时间段内完成自动签到',
+                    )}
+                  </span>
+                </div>
+                <Switch checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+              </div>
 
-        <div className="modal-body">
-          {error && (
-            <div className="message-bar error">
-              <AlertCircle size={14} />
-              <span>{error}</span>
-              <button onClick={() => setError(null)}>
-                <X size={14} />
-              </button>
-            </div>
-          )}
+              <div className={`config-form-section ${!enabled ? 'disabled' : ''}`}>
+                <h3 className="section-title">
+                  {t('workbuddy.checkin.randomTimeRange', '签到时间段')}
+                </h3>
 
-          {activeTab === 'settings' && (
-            <div className="auto-checkin-settings">
-              <label className="setting-row">
-                <span>{t('workbuddy.autoCheckin.enable', '启用自动签到')}</span>
-                <input
-                  type="checkbox"
-                  checked={enabled}
-                  onChange={(e) => setEnabled(e.target.checked)}
-                />
-              </label>
-
-              <div className="setting-row">
-                <span>{t('workbuddy.autoCheckin.timeRange', '签到时间段')}</span>
                 <div className="time-range-inputs">
                   <div className="time-input-group">
-                    <Clock size={14} />
+                    <label>{t('workbuddy.checkin.startTime', '开始时间')}</label>
                     <input
                       type="time"
                       value={startTime}
-                      onChange={(e) => setStartTime(e.target.value)}
+                      onChange={(e) => {
+                        setStartTime(e.target.value);
+                        setError(null);
+                      }}
+                      disabled={!enabled}
                     />
                   </div>
-                  <span className="time-separator">-</span>
+
+                  <span className="time-separator">{t('common.to', '至')}</span>
+
                   <div className="time-input-group">
-                    <Clock size={14} />
+                    <label>{t('workbuddy.checkin.endTime', '结束时间')}</label>
                     <input
                       type="time"
                       value={endTime}
-                      onChange={(e) => setEndTime(e.target.value)}
+                      onChange={(e) => {
+                        setEndTime(e.target.value);
+                        setError(null);
+                      }}
+                      disabled={!enabled}
                     />
                   </div>
                 </div>
-              </div>
 
-              <div className="setting-actions">
-                <button
-                  className="btn btn-primary btn-full"
-                  onClick={handleSave}
-                >
-                  {t('common.save', '保存')}
-                </button>
-              </div>
-
-              <div className="setting-divider" />
-
-              <div className="setting-row">
-                <span>{t('workbuddy.autoCheckin.manualTest', '手动测试')}</span>
-                <button
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => void handleManualTest()}
-                  disabled={manualTesting}
-                >
-                  {manualTesting ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <Play size={14} />
+                <p className="section-hint">
+                  {t(
+                    'workbuddy.checkin.timeRangeHint',
+                    '应用运行期间将在该时间段内自动完成签到并记录结果。',
                   )}
-                  {t('workbuddy.autoCheckin.testNow', '立即执行')}
-                </button>
+                </p>
               </div>
-            </div>
-          )}
-
-          {activeTab === 'history' && (
-            <div className="auto-checkin-history">
-              <div className="history-header">
-                <span className="history-count">
-                  {t('workbuddy.autoCheckin.logCount', '共 {{count}} 条记录', { count: logs.length })}
+            </>
+          ) : (
+            <div className="auto-checkin-history-container">
+              <div className="history-toolbar">
+                <span className="history-hint">
+                  {!logsLoading && !migrationPending && !logsError && t(
+                    'common.shared.checkin.historyRangeHint',
+                    '仅保留近 30 天的自动签到记录（共 {{count}} 条）',
+                    { count: logs.length },
+                  )}
                 </span>
-                {logs.length > 0 && (
+                <div className="history-toolbar-actions">
                   <button
-                    className="btn btn-danger btn-sm"
-                    onClick={() => {
-                      if (confirm(t('workbuddy.autoCheckin.confirmClear', '确定清空所有记录？'))) {
-                        clearTraeAutoCheckinLogs();
-                      }
-                    }}
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => void handleManualTest()}
+                    disabled={manualTesting}
+                    title={t('common.shared.checkin.manualTest', '测试触发一次自动签到')}
                   >
-                    <Trash2 size={14} />
-                    {t('common.clear', '清空')}
+                    {manualTesting ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <Play size={12} />
+                    )}
+                    {t('common.shared.checkin.manualTest', '测试执行')}
                   </button>
-                )}
+                  {logs.length > 0 && (
+                    <button
+                      className="btn btn-secondary btn-xs"
+                      onClick={handleClearLogs}
+                      title={t('common.shared.checkin.clearLogs', '清空记录')}
+                    >
+                      <Trash2 size={12} />
+                      {t('common.shared.checkin.clearLogs', '清空')}
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {logs.length === 0 ? (
-                <div className="history-empty">
-                  <p>{t('workbuddy.autoCheckin.noLogs', '暂无签到记录')}</p>
+              {migrationPending && <p className="section-hint" role="status">{t('common.historyRestoring')}</p>}
+              {logsError && (
+                <div className="history-toolbar" role="alert">
+                  <span>{t('common.shared.checkin.historyLoadFailed', '读取自动签到记录失败：{{message}}', {
+                    message: logsError === LOCAL_HISTORY_TIMEOUT ? t('common.dataQueryBusy') : logsError,
+                  })}</span>
+                  <button type="button" className="btn btn-secondary btn-xs" onClick={() => refreshLogs(true)}>
+                    {t('common.retry')}
+                  </button>
                 </div>
+              )}
+              {logsLoading && logs.length === 0 && !migrationPending ? (
+                <div className="auto-checkin-empty-history">
+                  <Loader2 size={32} className="animate-spin" />
+                  <span>{t('common.shared.checkin.historyLoading', '正在读取自动签到记录...')}</span>
+                </div>
+              ) : logs.length === 0 ? (
+                !migrationPending && !logsError && (
+                  <div className="auto-checkin-empty-history">
+                    <Clock size={32} />
+                    <span>{t('common.shared.checkin.noHistory', '暂无近 30 天的自动签到记录')}</span>
+                  </div>
+                )
               ) : (
-                <div className="history-list">
-                  {logs.map((log) => (
-                    <div key={log.id} className="history-item">
-                      <div
-                        className="history-item-header"
-                        onClick={() => toggleLogExpand(log.id)}
-                      >
-                        <div className="history-item-date">
-                          <span className={`history-status-dot ${log.status}`} />
-                          <span>{log.date}</span>
-                        </div>
-                        <div className="history-item-summary">
-                          <span className="history-stat success">{log.successCount}</span>
-                          <span className="history-stat already">{log.alreadyCheckedCount}</span>
-                          <span className="history-stat failed">{log.failedCount}</span>
-                          <span className="history-time">{log.timestamp.split(' ')[1]}</span>
-                          {expandedLogIds[log.id] ? (
-                            <ChevronUp size={14} />
-                          ) : (
-                            <ChevronDown size={14} />
-                          )}
-                        </div>
-                      </div>
-                      {expandedLogIds[log.id] && (
-                        <div className="history-item-details">
-                          {log.details.map((detail, index) => (
-                            <div key={index} className="history-detail-row">
-                              {statusIcon(detail.status)}
-                              <span className="detail-email">{detail.email}</span>
-                              <span className={`detail-status ${detail.status}`}>
-                                {statusText(detail.status)}
-                              </span>
-                              {detail.time && <span className="detail-time">{detail.time}</span>}
-                              {detail.message && (
-                                <span className="detail-message">{detail.message}</span>
-                              )}
-                            </div>
-                          ))}
-                          <div className="history-detail-footer">
-                            {t('workbuddy.autoCheckin.duration', '耗时: {{ms}}ms', {
-                              ms: log.durationMs,
+                <div className="auto-checkin-history-list">
+                  {logs.map((log) => {
+                    const isExpanded = !!expandedLogIds[log.id];
+
+                    return (
+                      <div key={log.id} className="history-log-item">
+                        <AutoCheckinLogHeader
+                          log={log}
+                          expanded={isExpanded}
+                          onToggle={() => toggleExpand(log.id)}
+                        />
+
+                        {isExpanded && log.details && log.details.length > 0 && (
+                          <div className="history-log-details">
+                            {log.details.map((item, idx) => {
+                              const maskedEmail = maskSensitiveValue(item.email, privacyMode);
+                              return (
+                              <div key={idx} className="log-detail-row">
+                                <div className="detail-account-info">
+                                  <span className="detail-account" title={maskedEmail}>
+                                    {maskedEmail}
+                                  </span>
+                                  {item.time && <span className="detail-time">{item.time}</span>}
+                                </div>
+                                <span
+                                  className={`detail-status ${
+                                    item.status === 'success' || item.status === 'already_checked'
+                                      ? 'success'
+                                      : 'failed'
+                                  }`}
+                                >
+                                  {item.status === 'success'
+                                    ? item.message || t('common.shared.checkin.detailSuccess', '签到成功')
+                                    : item.status === 'already_checked'
+                                      ? t('common.shared.checkin.detailAlreadyClaimed', '今日已领')
+                                      : item.message || t('common.shared.checkin.detailError', '签到异常')}
+                                </span>
+                              </div>
+                              );
                             })}
                           </div>
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
+          )}
+          {error && (
+            <div className="config-error-message">
+              <AlertCircle size={14} /> {error}
+            </div>
+          )}
+        </div>
+
+        <div className="modal-footer">
+          {activeTab === 'settings' ? (
+            <>
+              <button className="btn btn-secondary" onClick={onClose}>
+                {t('common.cancel', '取消')}
+              </button>
+              <button
+                className="btn btn-primary"
+                onClick={() => void handleSave()}
+                disabled={saving}
+              >
+                {saving && <Loader2 size={14} className="animate-spin" />}
+                {t('common.save', '保存')}
+              </button>
+            </>
+          ) : (
+            <button className="btn btn-secondary" onClick={onClose}>
+              {t('common.close', '关闭')}
+            </button>
           )}
         </div>
       </div>

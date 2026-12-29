@@ -71,6 +71,7 @@ export interface ClaudeAccount {
   account_note?: string | null;
   created_at: number;
   last_used: number;
+  last_switched_at?: number | null;
 }
 
 export interface ClaudeDesktopLoginStartResponse {
@@ -101,13 +102,6 @@ export interface ClaudeDesktopLoginProgressPayload {
   percent?: number | null;
   downloadedBytes?: number | null;
   totalBytes?: number | null;
-}
-
-export interface ClaudeOAuthStartResponse {
-  loginId: string;
-  verificationUri: string;
-  expiresIn: number;
-  intervalSeconds: number;
 }
 
 export interface ClaudeDesktopGatewayModel {
@@ -196,31 +190,57 @@ function isClaudeBillingSourceValue(value?: string | null): boolean {
   return key === 'apple subscription' || key === 'stripe subscription';
 }
 
-function deriveClaudePlanBadge(account: ClaudeAccount): string {
+export type ClaudePlanSource = Pick<ClaudeAccount,
+  | 'auth_mode' | 'plan_type' | 'organization_name'
+  | 'desktop_profile_dir' | 'desktop_profile_imported_at'
+  | 'claude_config_raw' | 'claude_credentials_raw'
+>;
+
+function deriveClaudePlanBadge(account: ClaudePlanSource): string {
   const configOauth = asPlainRecord(asPlainRecord(account.claude_config_raw)?.oauthAccount);
   const credentialsOauth = asPlainRecord(asPlainRecord(account.claude_credentials_raw)?.claudeAiOauth);
   const profile = asPlainRecord(credentialsOauth?.profile);
 
-  const candidates = [
-    account.plan_type,
+  const rateLimitPlans = [
+    readStringPath(configOauth, ['rateLimitTier']),
+    readStringPath(credentialsOauth, ['rateLimitTier']),
+    readStringPath(profile, ['organization', 'rate_limit_tier']),
+  ]
+    .map((candidate) => normalizeClaudePlanValue(candidate))
+    .filter(Boolean);
+
+  const refineMax = (plan: string): string => {
+    if (plan === 'Max') {
+      const subtier = rateLimitPlans.find((item) => item === 'Max 5x' || item === 'Max 20x');
+      if (subtier) return subtier;
+    }
+    return plan;
+  };
+
+  const explicitCandidates = [
     readStringPath(configOauth, ['subscriptionType']),
     readStringPath(credentialsOauth, ['subscriptionType']),
     readStringPath(configOauth, ['organizationType']),
     readStringPath(profile, ['organization', 'organization_type']),
-    readStringPath(configOauth, ['rateLimitTier']),
-    readStringPath(credentialsOauth, ['rateLimitTier']),
-    readStringPath(profile, ['organization', 'rate_limit_tier']),
   ];
 
-  for (const candidate of candidates) {
+  for (const candidate of explicitCandidates) {
+    const normalized = normalizeClaudePlanValue(candidate);
+    if (normalized && normalized !== 'Free') return refineMax(normalized);
+  }
+
+  if (readBooleanPath(profile, ['account', 'has_claude_max'])) return refineMax('Max');
+  if (readBooleanPath(profile, ['account', 'has_claude_pro'])) return 'Pro';
+
+  const savedPlan = normalizeClaudePlanValue(account.plan_type);
+  if (savedPlan) return refineMax(savedPlan);
+
+  for (const candidate of explicitCandidates) {
     const normalized = normalizeClaudePlanValue(candidate);
     if (normalized) return normalized;
   }
 
-  if (readBooleanPath(profile, ['account', 'has_claude_max'])) return 'Max';
-  if (readBooleanPath(profile, ['account', 'has_claude_pro'])) return 'Pro';
-
-  return '';
+  return rateLimitPlans[0] || '';
 }
 
 export function normalizeClaudeAuthMode(mode?: ClaudeAuthMode | string | null): NormalizedClaudeAuthMode {
@@ -231,7 +251,7 @@ export function normalizeClaudeAuthMode(mode?: ClaudeAuthMode | string | null): 
   return 'oauth';
 }
 
-export function isClaudeDesktopOAuthAccount(account: ClaudeAccount): boolean {
+export function isClaudeDesktopOAuthAccount(account: ClaudePlanSource): boolean {
   if (normalizeClaudeAuthMode(account.auth_mode) === 'desktop_gateway') return false;
   if (normalizeClaudeAuthMode(account.auth_mode) === 'desktop_oauth') return true;
   if (account.desktop_profile_dir || account.desktop_profile_imported_at) return true;
@@ -241,6 +261,10 @@ export function isClaudeDesktopOAuthAccount(account: ClaudeAccount): boolean {
 
 export function isClaudeDesktopGatewayAccount(account: ClaudeAccount): boolean {
   return normalizeClaudeAuthMode(account.auth_mode) === 'desktop_gateway';
+}
+
+export function isClaudeProviderApiKeyAccount(account: ClaudeAccount): boolean {
+  return normalizeClaudeAuthMode(account.auth_mode) === 'api_key' || isClaudeDesktopGatewayAccount(account);
 }
 
 export function isClaudeDesktopRuntimeAccount(account: ClaudeAccount): boolean {
@@ -255,15 +279,21 @@ export function getClaudeAccountDisplayEmail(account: ClaudeAccount): string {
   return account.id;
 }
 
-export function getClaudePlanBadge(account: ClaudeAccount): string {
+/** Claude rejected the saved login, so the stored plan and quota are out of date. */
+export function isClaudeSessionInvalid(account: Pick<ClaudeAccount, 'quota_error'>): boolean {
+  return account.quota_error?.code === 'desktop_session_invalid';
+}
+
+export function getClaudePlanBadge(account: ClaudePlanSource): string {
+  // Desktop plan labels are authored by the backend; preserve custom/raw labels.
+  if (isClaudeDesktopOAuthAccount(account)) {
+    const plan = account.plan_type?.trim();
+    return plan && !/^(claude\s+desktop|desktop)$/i.test(plan) && !isClaudeBillingSourceValue(plan) ? plan : '';
+  }
   const derivedPlan = deriveClaudePlanBadge(account);
   if (derivedPlan) return derivedPlan;
 
   const raw = account.plan_type?.trim();
-  if (isClaudeDesktopOAuthAccount(account)) {
-    if (!raw || /^claude\s+desktop$/i.test(raw) || /^desktop$/i.test(raw) || isClaudeBillingSourceValue(raw)) return '';
-    return raw;
-  }
   if (raw && !isClaudeBillingSourceValue(raw)) return raw;
   if (!raw) {
     const org = account.organization_name?.trim();
@@ -305,8 +335,8 @@ export function getClaudeApiProviderLabel(account: ClaudeAccount): string {
   }
 }
 
-export function getClaudePlanBadgeClass(account: ClaudeAccount): string {
-  const raw = getClaudePlanBadge(account).toLowerCase();
+export function getClaudePlanBadgeClass(plan: string): string {
+  const raw = plan.toLowerCase();
   if (!raw) return 'unknown';
   if (raw.includes('team') || raw.includes('enterprise') || raw.includes('org')) {
     return 'team';

@@ -1,12 +1,16 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   AccountGroup,
   getPlatformGroups,
+  orderGroupsByIds,
   removeAccountsFromPlatformGroup,
-  getActiveGroupTab,
+  reorderPlatformGroups,
   setActiveGroupTab,
 } from '../services/platformGroupService';
 import { invalidateCache as invalidateLegacyCache } from '../services/accountGroupService';
+import { useActiveGroupTab } from './useActiveGroupTab';
+
+const EMPTY_GROUPS: AccountGroup[] = [];
 
 export interface UsePlatformAccountGroupsReturn {
   platform: string;
@@ -21,23 +25,25 @@ export interface UsePlatformAccountGroupsReturn {
   setShowAddToGroupModal: (show: boolean) => void;
   filterAccountsByGroup: <T extends { id: string }>(rawAccounts: T[]) => T[];
   handleRemoveFromGroup: (accountIds: string[]) => Promise<void>;
+  handleReorderGroups?: (orderedGroupIds: string[]) => Promise<void>;
 }
 
 export function usePlatformAccountGroups(
   platform: string,
   onClearSelection?: () => void
 ): UsePlatformAccountGroupsReturn {
-  const [groups, setGroups] = useState<AccountGroup[]>([]);
-  const [groupsReady, setGroupsReady] = useState(false);
-  const [activeGroupId, setActiveGroupIdState] = useState<string | null>(() => getActiveGroupTab(platform));
+  const [loadedGroups, setLoadedGroups] = useState<Record<string, AccountGroup[]>>({});
+  const platformGroups = loadedGroups[platform];
+  const groups = platformGroups ?? EMPTY_GROUPS;
+  const activeGroupId = useActiveGroupTab(platform, platformGroups);
   const [showManageModal, setShowManageModal] = useState(false);
   const [showAddToGroupModal, setShowAddToGroupModal] = useState(false);
+  const reorderSeqRef = useRef(0);
 
   const reloadGroups = useCallback(async () => {
     try {
       const list = await getPlatformGroups(platform);
-      setGroups(list);
-      setGroupsReady(true);
+      setLoadedGroups(previous => ({ ...previous, [platform]: list }));
     } catch (err) {
       console.error(`[usePlatformAccountGroups] Failed to load groups for ${platform}:`, err);
     }
@@ -47,21 +53,8 @@ export function usePlatformAccountGroups(
     reloadGroups();
   }, [reloadGroups]);
 
-  // Sync activeGroupId: if groups loaded and activeGroupId is not found in groups, reset to null
-  useEffect(() => {
-    if (!groupsReady) return;
-    if (activeGroupId !== null && activeGroupId !== '__ungrouped__') {
-      const exists = groups.some((g) => g.id === activeGroupId);
-      if (!exists) {
-        setActiveGroupIdState(null);
-        setActiveGroupTab(platform, null);
-      }
-    }
-  }, [activeGroupId, groups, groupsReady, platform]);
-
   const setActiveGroupId = useCallback(
     (id: string | null) => {
-      setActiveGroupIdState(id);
       setActiveGroupTab(platform, id);
       onClearSelection?.();
     },
@@ -110,6 +103,35 @@ export function usePlatformAccountGroups(
     [activeGroupId, platform, reloadGroups, onClearSelection]
   );
 
+  const handleReorderGroups = useCallback(
+    async (orderedGroupIds: string[]) => {
+      const seq = ++reorderSeqRef.current;
+      setLoadedGroups((previous) => {
+        const current = previous[platform];
+        if (!current) return previous;
+        return {
+          ...previous,
+          [platform]: orderGroupsByIds(current, orderedGroupIds),
+        };
+      });
+      try {
+        const reordered = await reorderPlatformGroups(platform, orderedGroupIds);
+        if (platform === 'antigravity') {
+          invalidateLegacyCache();
+        }
+        if (seq === reorderSeqRef.current) {
+          setLoadedGroups((previous) => ({ ...previous, [platform]: reordered }));
+        }
+      } catch (err) {
+        console.error(`[usePlatformAccountGroups] Failed to reorder groups:`, err);
+        if (seq === reorderSeqRef.current) {
+          await reloadGroups();
+        }
+      }
+    },
+    [platform, reloadGroups]
+  );
+
   return {
     platform,
     groups,
@@ -123,5 +145,6 @@ export function usePlatformAccountGroups(
     setShowAddToGroupModal,
     filterAccountsByGroup,
     handleRemoveFromGroup,
+    handleReorderGroups,
   };
 }

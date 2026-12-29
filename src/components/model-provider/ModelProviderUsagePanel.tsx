@@ -1,3 +1,4 @@
+import { customProviderMetrics } from '../../presentation/modelProviderMetrics';
 import { useTranslation } from 'react-i18next';
 import {
   formatModelProviderUsageInteger,
@@ -27,9 +28,11 @@ export function ModelProviderUsagePanel({
   const { t } = useTranslation();
   const usageMode = resolveModelProviderUsageMode(summary ?? undefined);
   const isSupportedUsage =
+    usageMode === 'cockpit' ||
     usageMode === 'sub2api' ||
     usageMode === 'new_api' ||
-    usageMode === 'token_plan';
+    usageMode === 'token_plan' ||
+    usageMode === 'custom';
   const classNames = [
     'codex-api-key-usage-panel',
     usageMode ?? 'sub2api',
@@ -86,6 +89,20 @@ export function ModelProviderUsagePanel({
             </span>
             <strong>{resetDetail?.value || '-'}</strong>
           </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (usageMode === 'custom') {
+    const metrics = customProviderMetrics(summary, t);
+    return (
+      <div className={classNames}>
+        <div className="codex-api-key-usage-grid">
+          {metrics.length === 0 && <span>{t('dashboard.noData', '暂无数据')}</span>}
+          {metrics.map(([label, value]) => (
+            <div key={label}><span>{label}</span><strong>{value}</strong></div>
+          ))}
         </div>
       </div>
     );

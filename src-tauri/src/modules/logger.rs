@@ -2,8 +2,6 @@ use crate::modules::account::get_data_dir;
 use chrono::{DateTime, Duration, Local};
 use regex::{Captures, Regex};
 use std::fs;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use tracing::{error, info, warn};
@@ -28,7 +26,6 @@ const LOG_RETENTION_DAYS: i64 = 3;
 const DEFAULT_LOG_TAIL_LINES: usize = 200;
 const MIN_LOG_TAIL_LINES: usize = 20;
 const MAX_LOG_TAIL_LINES: usize = 5000;
-const LOG_TAIL_SCAN_CHUNK_BYTES: usize = 8192;
 static EMAIL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b")
         .expect("email regex should be valid")
@@ -101,43 +98,38 @@ where
         paths.push(path);
     }
 
-    paths.sort_by(|left, right| compare_log_paths_by_recency(left, right));
+    paths.sort_by_cached_key(|path| {
+        let modified = fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        std::cmp::Reverse((modified, path.file_name().map(std::ffi::OsStr::to_os_string)))
+    });
     Ok(paths)
-}
-
-fn compare_log_paths_by_recency(left: &PathBuf, right: &PathBuf) -> std::cmp::Ordering {
-    let left_modified = fs::metadata(left)
-        .and_then(|metadata| metadata.modified())
-        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    let right_modified = fs::metadata(right)
-        .and_then(|metadata| metadata.modified())
-        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-    right_modified
-        .cmp(&left_modified)
-        .then_with(|| right.file_name().cmp(&left.file_name()))
 }
 
 pub fn list_managed_log_files() -> Result<Vec<PathBuf>, String> {
     list_log_files_by_name(is_managed_log_file_name)
 }
 
-pub fn resolve_managed_log_file(file_name: Option<&str>) -> Result<PathBuf, String> {
-    let log_files = list_managed_log_files()?;
+pub fn resolve_managed_log_file<'a>(
+    log_files: &'a [PathBuf],
+    file_name: Option<&str>,
+) -> Result<&'a Path, String> {
     if log_files.is_empty() {
         return Err("未找到可用日志文件".to_string());
     }
 
     if let Some(file_name) = file_name.map(str::trim).filter(|name| !name.is_empty()) {
         return log_files
-            .into_iter()
+            .iter()
             .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(file_name))
+            .map(PathBuf::as_path)
             .ok_or_else(|| format!("未找到指定日志文件: {}", file_name));
     }
 
     log_files
-        .into_iter()
-        .next()
+        .first()
+        .map(PathBuf::as_path)
         .ok_or_else(|| "未找到可用日志文件".to_string())
 }
 
@@ -148,51 +140,9 @@ pub fn get_latest_app_log_file() -> Result<PathBuf, String> {
         .ok_or_else(|| "未找到可用日志文件".to_string())
 }
 
-pub fn read_log_tail_lines(log_file: &Path, line_limit: usize) -> Result<String, String> {
-    let line_limit = line_limit.max(1);
-    let mut file = File::open(log_file).map_err(|e| format!("打开日志文件失败: {}", e))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| format!("读取日志文件元数据失败: {}", e))?
-        .len();
-
-    if file_len == 0 {
-        return Ok(String::new());
-    }
-
-    let mut pos = file_len;
-    let mut newline_count = 0usize;
-    let mut start_offset = 0u64;
-    let mut buffer = [0u8; LOG_TAIL_SCAN_CHUNK_BYTES];
-
-    'scan: while pos > 0 {
-        let read_size = usize::min(LOG_TAIL_SCAN_CHUNK_BYTES, pos as usize);
-        pos -= read_size as u64;
-
-        file.seek(SeekFrom::Start(pos))
-            .map_err(|e| format!("读取日志定位失败: {}", e))?;
-        file.read_exact(&mut buffer[..read_size])
-            .map_err(|e| format!("读取日志内容失败: {}", e))?;
-
-        for idx in (0..read_size).rev() {
-            if buffer[idx] != b'\n' {
-                continue;
-            }
-            newline_count += 1;
-            if newline_count > line_limit {
-                start_offset = pos + idx as u64 + 1;
-                break 'scan;
-            }
-        }
-    }
-
-    file.seek(SeekFrom::Start(start_offset))
-        .map_err(|e| format!("读取日志定位失败: {}", e))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("读取日志内容失败: {}", e))?;
-    Ok(String::from_utf8_lossy(&bytes).to_string())
-}
+#[path = "../../../crates/cockpit-core/src/modules/log_tail.rs"]
+mod log_tail;
+pub use log_tail::read_log_tail_lines;
 
 fn cleanup_expired_logs(log_dir: &Path) {
     let cutoff = Local::now() - Duration::days(LOG_RETENTION_DAYS);
@@ -429,13 +379,17 @@ fn is_cdp_diagnostic_message(message: &str) -> bool {
     message.starts_with("[Codex Auth CDP]") || message.starts_with("[Codex Auth Network]")
 }
 
+#[path = "../../../crates/cockpit-core/src/modules/log_credentials.rs"]
+mod log_credentials;
+
 fn sanitize_message(message: &str) -> String {
+    let safe = log_credentials::redact(message);
     EMAIL_REGEX
-        .replace_all(message, |caps: &Captures| mask_email(&caps[0]))
+        .replace_all(&safe, |caps: &Captures| mask_email(&caps[0]))
         .to_string()
 }
 
-fn mask_email(email: &str) -> String {
+pub(crate) fn mask_email(email: &str) -> String {
     let (local, domain) = match email.split_once('@') {
         Some(parts) => parts,
         None => return email.to_string(),

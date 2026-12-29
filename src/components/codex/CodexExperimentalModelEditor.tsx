@@ -1,3 +1,5 @@
+import { DialogSurface } from '../DialogFrame';
+import { containsWithScrollbar } from '../../utils/scrollbarContainment';
 import {
   ChevronDown,
   GripVertical,
@@ -8,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   useEffect,
   useMemo,
@@ -30,17 +33,33 @@ import {
   getCodexModelContextTemplate,
   validateModelContext,
 } from "../../utils/codexModelContext";
-import { getCodexModelReasoningEfforts } from "../../services/codexService";
+import { getCodexBaseCatalogSource, getCodexModelReasoningEfforts } from "../../services/codexService";
 import { CODEX_REASONING_EFFORT_ORDER, sortCodexReasoningEfforts, withSupportedReasoningEfforts } from "../../utils/codexModelConfig";
 import { dropdownLayer, dropdownPlacement, type DropdownPlacement } from "../../utils/dropdownPlacement";
+import { renderPlatformIcon } from "../../utils/platformMeta";
+import { useEscCloseTopmost } from "../../hooks/useEscClose";
 import { SingleSelectDropdown } from "../SingleSelectDropdown";
 import { CodexModelConfigTransferModal } from "./CodexModelConfigTransferModal";
+import { CodexProviderModelFetch } from "./CodexProviderModelFetch";
 import "./CodexExperimentalModelEditor.css";
 
 export interface CodexExperimentalModelSource {
   label: string;
   kind: "subscription" | "api" | "missing";
   managed?: boolean;
+  platform?: "antigravity" | "workbuddy" | "codex";
+}
+
+function ModelSourceBadge({ source, className }: {
+  source: CodexExperimentalModelSource;
+  className: string;
+}) {
+  return (
+    <span className={className} data-kind={source.kind} title={source.label}>
+      {source.platform && renderPlatformIcon(source.platform, 14)}
+      <span className="codex-experimental-model-source-label">{source.label}</span>
+    </span>
+  );
 }
 
 export interface CodexAvailableChannel {
@@ -48,6 +67,13 @@ export interface CodexAvailableChannel {
   namespace: string;
   providerName: string;
   models: string[];
+  discovery?: {
+    accountId: string;
+    baseUrl: string;
+    apiKey: string;
+    wireApi?: string;
+    authScheme?: "x-api-key" | "bearer";
+  };
 }
 
 interface CodexExperimentalModelEditorProps {
@@ -64,10 +90,18 @@ interface CodexExperimentalModelEditorProps {
   onDefaultModelChange?: (modelId: string | null) => void;
   onValidationChange?: (error: string | null) => void;
   onModelRemoved?: (removedModelId: string) => void;
-  onModelAdded?: (addedModelId: string) => void;
+  onModelAdded?: (addedModelId: string, discoveredRouteId?: string) => void;
 }
 
-const MODEL_ID_PATTERN = /^[A-Za-z0-9._:/-]+$/;
+const INVALID_MODEL_ID_CHARACTER = /[^A-Za-z0-9._:/@+-]/;
+function isValidModelId(modelId: string): boolean {
+  return modelId.length > 0
+    && modelId.length <= 128
+    && !INVALID_MODEL_ID_CHARACTER.test(modelId)
+    && !modelId.split("/").some((segment) => segment === "." || segment === "..");
+}
+
+const channelModelId = (namespace: string, model: string) => namespace ? `${namespace}/${model.trim()}` : model.trim();
 const CONTEXT_PRESETS = {
   preset_516k: { context_window: 516000, auto_compact_token_limit: 464400 },
   preset_1m: { context_window: 1000000, auto_compact_token_limit: 900000 },
@@ -120,7 +154,7 @@ function CustomContextDialog({
   const { t } = useTranslation();
   return createPortal(
     <div className="codex-experimental-model-custom-context-overlay">
-      <div
+      <DialogSurface onDismiss={onClose}
         className="codex-experimental-model-custom-context-modal"
         role="dialog"
         aria-modal="true"
@@ -239,7 +273,7 @@ function CustomContextDialog({
             {t("common.confirm", "确认")}
           </button>
         </div>
-      </div>
+      </DialogSurface>
     </div>,
     document.body,
   );
@@ -273,7 +307,7 @@ function resolveContextPreset(
 
 export function validateCodexExperimentalModels(
   models: CodexExperimentalModelDefinition[],
-  translate: (key: string, fallback: string) => string,
+  translate: (key: string, fallback?: string) => string,
   effectiveEfforts?: Record<string, CodexReasoningEffort[]>,
 ): string | null {
   if (models.length === 0) {
@@ -284,8 +318,8 @@ export function validateCodexExperimentalModels(
   }
   const seen = new Set<string>();
   for (const model of models) {
-    const modelId = model.model_id.trim();
-    if (!modelId || modelId.length > 128 || !MODEL_ID_PATTERN.test(modelId)) {
+    const modelId = model.model_id;
+    if (!isValidModelId(modelId)) {
       return translate(
         "codex.experimentalModelCatalog.models.validation.modelId",
         "模型 ID 只能包含字母、数字、点、横线、下划线、斜杠和冒号。",
@@ -309,6 +343,10 @@ export function validateCodexExperimentalModels(
     const efforts = effectiveEfforts?.[model.model_id] ?? model.reasoning_efforts;
     if (model.default_reasoning_effort && efforts && !efforts.includes(model.default_reasoning_effort)) {
       return translate("codex.experimentalModels.defaultReasoningInvalid", "默认推理档位必须属于当前支持的档位。");
+    }
+    if (model.ultra_reasoning_effort && (model.ultra_reasoning_effort === "ultra"
+      || (efforts && (!efforts.includes("ultra") || !efforts.includes(model.ultra_reasoning_effort))))) {
+      return translate("codex.experimentalModels.ultraReasoningInvalid");
     }
     seen.add(key);
   }
@@ -375,6 +413,14 @@ export function CodexExperimentalModelEditor({
     onModelsChange(nextModels);
   };
   const [managerOpen, setManagerOpen] = useState(false);
+  const [usesEmbeddedCatalog, setUsesEmbeddedCatalog] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void getCodexBaseCatalogSource().then((source) => {
+      if (!cancelled) setUsesEmbeddedCatalog(source === "embedded");
+    }).catch((error) => console.warn("[Codex] Failed to read base model catalog source:", error));
+    return () => { cancelled = true; };
+  }, []);
   const [transferOpen, setTransferOpen] = useState(false);
   const [effectiveEfforts, setEffectiveEfforts] = useState<Record<string, CodexReasoningEffort[]>>({});
   const [reasoningLoadFailed, setReasoningLoadFailed] = useState(false);
@@ -409,6 +455,7 @@ export function CodexExperimentalModelEditor({
   const [customContextDraft, setCustomContextDraft] =
     useState<CustomContextDraft | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [discoveredChannels, setDiscoveredChannels] = useState<Record<string, { source: string; models: string[] }>>({});
   const [draggingModelId, setDraggingModelId] = useState<string | null>(null);
   const [channelSearchQuery, setChannelSearchQuery] = useState("");
   const addMenuRef = useRef<HTMLDivElement | null>(null);
@@ -417,6 +464,46 @@ export function CodexExperimentalModelEditor({
   const [pickerMenuStyle, setPickerMenuStyle] = useState<DropdownPlacement | null>(null);
   const pickerOpen = !disabled && (mode === "inline" || managerOpen)
     && (openReasoningIndex !== null || openContextIndex !== null);
+  const closePicker = (restoreFocus = true) => {
+    setOpenReasoningIndex(null);
+    setOpenContextIndex(null);
+    if (restoreFocus) pickerTriggerRef.current?.focus();
+  };
+  const focusPickerSelection = () => {
+    (pickerMenuRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?? pickerMenuRef.current?.querySelector<HTMLElement>('[role="option"]'))?.focus();
+  };
+  const openPicker = (kind: "reasoning" | "context", index: number) => {
+    if ((kind === "reasoning" ? openReasoningIndex : openContextIndex) === index) {
+      focusPickerSelection();
+      return;
+    }
+    setPickerMenuStyle(null);
+    setOpenReasoningIndex(kind === "reasoning" ? index : null);
+    setOpenContextIndex(kind === "context" ? index : null);
+  };
+  const handlePickerKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Tab") {
+      event.preventDefault();
+      closePicker();
+      return;
+    }
+    const items = Array.from(pickerMenuRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
+    if (!items.length) return;
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+      : event.key === "ArrowDown" ? (index + 1) % items.length
+      : event.key === "ArrowUp" ? (index - 1 + items.length) % items.length : -1;
+    if (next >= 0) {
+      event.preventDefault();
+      items[next].focus();
+    }
+  };
+  useEscCloseTopmost(pickerOpen, closePicker, pickerMenuRef);
+  useEffect(() => {
+    if (!pickerOpen || !pickerMenuStyle) return;
+    focusPickerSelection();
+  }, [pickerOpen, openReasoningIndex, openContextIndex, Boolean(pickerMenuStyle)]);
   useEffect(() => {
     if (!disabled && (mode === "inline" || managerOpen)) return;
     setOpenReasoningIndex(null);
@@ -427,7 +514,7 @@ export function CodexExperimentalModelEditor({
     if (!addMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (addMenuRef.current && !addMenuRef.current.contains(target)) {
+      if (addMenuRef.current && !containsWithScrollbar(addMenuRef.current, target)) {
         setAddMenuOpen(false);
       }
     };
@@ -439,7 +526,7 @@ export function CodexExperimentalModelEditor({
     if (!pickerOpen) return;
     const updateMenuPosition = (event?: Event) => {
       const target = event?.target;
-      if (event?.type === "scroll" && target instanceof Node && pickerMenuRef.current?.contains(target)) return;
+      if (event?.type === "scroll" && target instanceof Node && containsWithScrollbar(pickerMenuRef.current, target)) return;
       const trigger = pickerTriggerRef.current;
       if (!trigger) return;
       const layers: string[] = [];
@@ -454,9 +541,8 @@ export function CodexExperimentalModelEditor({
     };
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (pickerTriggerRef.current?.contains(target) || pickerMenuRef.current?.contains(target)) return;
-      setOpenReasoningIndex(null);
-      setOpenContextIndex(null);
+      if (containsWithScrollbar(pickerTriggerRef.current, target) || containsWithScrollbar(pickerMenuRef.current, target)) return;
+      closePicker(false);
     };
     updateMenuPosition();
     document.addEventListener("pointerdown", handlePointerDown);
@@ -479,6 +565,20 @@ export function CodexExperimentalModelEditor({
   const existingModelIds = useMemo(
     () => new Set(models.map((m) => m.model_id.trim().toLowerCase())),
     [models],
+  );
+  const catalogAdditions = useMemo(() => {
+    const seen = new Set(existingModelIds);
+    return resetModels.filter((model) => {
+      const id = model.model_id.trim().toLowerCase();
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  }, [existingModelIds, resetModels]);
+  const hasAddChoices = catalogAdditions.length > 0 || Boolean(availableChannels?.length);
+  const catalogQuery = channelSearchQuery.trim().toLowerCase();
+  const visibleCatalogAdditions = catalogAdditions.filter((model) =>
+    model.model_id.toLowerCase().includes(catalogQuery) || model.display_name?.toLowerCase().includes(catalogQuery),
   );
 
   const resetAvailable = resetModels.length > 0;
@@ -549,8 +649,17 @@ export function CodexExperimentalModelEditor({
     setAddMenuOpen(false);
   };
 
-  const handleToggleChannelModel = (namespace: string, upstreamModel: string) => {
-    const modelId = `${namespace}/${upstreamModel.trim()}`;
+  const appendCatalogModels = (additions: CodexExperimentalModelDefinition[]) => {
+    if (disabled || additions.length === 0) return;
+    onChange([...models, ...additions]);
+    additions.forEach((model) => onModelAdded?.(model.model_id));
+    if (additions.length === catalogAdditions.length && !availableChannels?.length) {
+      setAddMenuOpen(false);
+    }
+  };
+
+  const handleToggleChannelModel = (namespace: string, upstreamModel: string, discoveredRouteId?: string) => {
+    const modelId = channelModelId(namespace, upstreamModel);
     const isAdded = existingModelIds.has(modelId.toLowerCase());
 
     if (isAdded) {
@@ -563,9 +672,9 @@ export function CodexExperimentalModelEditor({
       if (defaultModelId === modelId) {
         onDefaultModelChange?.(null);
       }
-      onModelRemoved?.(modelId);
+      if (namespace) onModelRemoved?.(modelId);
     } else {
-      const displayName = `${namespace} / ${upstreamModel.trim()}`;
+      const displayName = namespace ? `${namespace} / ${upstreamModel.trim()}` : modelId;
       onChange(
         insertModelsBySource(
           models,
@@ -573,22 +682,23 @@ export function CodexExperimentalModelEditor({
           resolveModelSource,
         ),
       );
-      onModelAdded?.(modelId);
+      if (namespace) onModelAdded?.(modelId, discoveredRouteId);
     }
   };
 
-  const handleAddAllChannelModels = (namespace: string, channelModels: string[]) => {
+  const handleAddAllChannelModels = (channel: CodexAvailableChannel, channelModels: string[]) => {
     const toAdd: CodexExperimentalModelDefinition[] = [];
     const seen = new Set(existingModelIds);
+    const configured = new Set(channel.models.map((model) => model.toLowerCase()));
     for (const upstreamModel of channelModels) {
-      const modelId = `${namespace}/${upstreamModel.trim()}`;
+      const modelId = channelModelId(channel.namespace, upstreamModel);
       if (seen.has(modelId.toLowerCase())) continue;
       seen.add(modelId.toLowerCase());
       toAdd.push({
         model_id: modelId,
-        display_name: `${namespace} / ${upstreamModel.trim()}`,
+        display_name: channel.namespace ? `${channel.namespace} / ${upstreamModel.trim()}` : modelId,
       });
-      onModelAdded?.(modelId);
+      if (channel.namespace) onModelAdded?.(modelId, configured.has(upstreamModel.toLowerCase()) ? undefined : channel.id);
     }
     if (toAdd.length > 0) {
       onChange(insertModelsBySource(models, toAdd, resolveModelSource));
@@ -597,7 +707,7 @@ export function CodexExperimentalModelEditor({
 
   const handleRemoveAllChannelModels = (namespace: string, channelModels: string[]) => {
     const targetIds = new Set(
-      channelModels.map((m) => `${namespace}/${m.trim()}`.toLowerCase()),
+      channelModels.map((m) => channelModelId(namespace, m).toLowerCase()),
     );
     const remaining = models.filter(
       (m) => !targetIds.has(m.model_id.trim().toLowerCase()),
@@ -605,10 +715,13 @@ export function CodexExperimentalModelEditor({
     if (remaining.length === 0) return;
 
     for (const upstream of channelModels) {
-      const fullId = `${namespace}/${upstream.trim()}`;
-      if (existingModelIds.has(fullId.toLowerCase())) {
+      const fullId = channelModelId(namespace, upstream);
+      if (namespace && existingModelIds.has(fullId.toLowerCase())) {
         onModelRemoved?.(fullId);
       }
+    }
+    if (defaultModelId && targetIds.has(defaultModelId.toLowerCase())) {
+      onDefaultModelChange?.(null);
     }
     onChange(remaining);
   };
@@ -620,10 +733,10 @@ export function CodexExperimentalModelEditor({
       if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
     });
     return models.map((model) => {
-      const modelId = model.model_id.trim();
+      const modelId = model.model_id;
       return {
         modelId:
-          !modelId || modelId.length > 128 || !MODEL_ID_PATTERN.test(modelId)
+          !isValidModelId(modelId)
             ? t(
                 "codex.experimentalModelCatalog.models.validation.modelId",
                 "模型 ID 只能包含字母、数字、点、横线、下划线、斜杠和冒号。",
@@ -651,28 +764,12 @@ export function CodexExperimentalModelEditor({
 
   const validationError = validateCodexExperimentalModels(
     models,
-    (key, fallback) => t(key, fallback),
+    (key, fallback) => fallback === undefined ? t(key) : t(key, fallback),
     effectiveEfforts,
   );
   useEffect(() => {
     onValidationChange?.(validationError);
   }, [onValidationChange, validationError]);
-
-  useEffect(() => {
-    if (!managerOpen && !customContextDraft) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (customContextDraft) {
-        setCustomContextDraft(null);
-        return;
-      }
-      setManagerOpen(false);
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [customContextDraft, managerOpen]);
 
   const updateModel = (
     index: number,
@@ -715,7 +812,7 @@ export function CodexExperimentalModelEditor({
         return withSupportedReasoningEfforts(model, [...current, effort]);
       }),
     );
-    if (effort === "official") setOpenReasoningIndex(null);
+    if (effort === "official") closePicker();
   };
 
   const applyContextPreset = (
@@ -736,13 +833,13 @@ export function CodexExperimentalModelEditor({
         return { ...model, ...CONTEXT_PRESETS[preset] };
       }),
     );
-    setOpenContextIndex(null);
+    closePicker();
   };
 
   const openCustomContextEditor = (index: number) => {
     const model = models[index];
     const template = model.context_window == null ? getCodexModelContextTemplate(model.model_id) : undefined;
-    setOpenContextIndex(null);
+    closePicker();
     const contextWindow =
       model.context_window ?? template?.context_window ?? DEFAULT_CONTEXT_DRAFT.context_window;
     setCustomContextDraft({
@@ -864,12 +961,15 @@ export function CodexExperimentalModelEditor({
       onChange(nextModels); onDefaultModelChange?.(nextDefaultId);
     }} />;
 
+  const embeddedCatalogNotice = usesEmbeddedCatalog && (
+    <p className="codex-experimental-model-editor__hint">
+      {t("codex.experimentalModelCatalog.models.embeddedFallback")}
+    </p>
+  );
   const editorContent = (
     <div className="codex-experimental-model-editor">
       <div className="codex-experimental-model-editor__header">
-        <span>
-          {t("codex.experimentalModelCatalog.models.title", "模型列表")}
-        </span>
+        {mode === "inline" && <span>{t("codex.experimentalModelCatalog.models.title")}</span>}
         <div className="codex-experimental-model-editor__header-actions">
           {transferButton}
           {resetAvailable && (
@@ -897,7 +997,7 @@ export function CodexExperimentalModelEditor({
             type="button"
             className="codex-experimental-model-editor__add-btn"
             onClick={() => {
-              if (availableChannels && availableChannels.length > 0) {
+              if (hasAddChoices) {
                 setAddMenuOpen((prev) => !prev);
               } else {
                 handleAddBlankModel();
@@ -909,7 +1009,7 @@ export function CodexExperimentalModelEditor({
           >
             <Plus size={14} />
             <span>{t("codex.experimentalModelCatalog.models.add", "添加模型")}</span>
-            {availableChannels && availableChannels.length > 0 && (
+            {hasAddChoices && (
               <ChevronDown size={13} className={addMenuOpen ? "is-open" : undefined} />
             )}
           </button>
@@ -933,24 +1033,54 @@ export function CodexExperimentalModelEditor({
                   onClick={handleAddBlankModel}
                 >
                   <Plus size={14} />
-                  <span>{t("codex.experimentalModelCatalog.models.addCustomBlank", "新建自定义空白模型")}</span>
+                  <span>{t("codex.experimentalModelCatalog.models.addCustomBlank")}</span>
                 </button>
 
+                {visibleCatalogAdditions.length > 0 && (
+                  <div className="codex-experimental-model-editor__channel-group">
+                    <div className="codex-experimental-model-editor__channel-head">
+                      <span className="codex-experimental-model-editor__channel-title">
+                        {t("codex.apiService.compat.modelCatalogLabel")}
+                      </span>
+                      <button
+                        type="button"
+                        className="codex-experimental-model-editor__channel-add-all"
+                        disabled={disabled}
+                        onClick={() => appendCatalogModels(visibleCatalogAdditions)}
+                      >
+                        {t("codex.experimentalModelCatalog.models.addAll", { count: visibleCatalogAdditions.length })}
+                      </button>
+                    </div>
+                    {visibleCatalogAdditions.map((model) => (
+                      <button
+                        type="button"
+                        key={model.model_id}
+                        className="codex-experimental-model-editor__add-menu-item"
+                        disabled={disabled}
+                        onClick={() => appendCatalogModels([model])}
+                        title={t("codex.experimentalModelCatalog.models.add")}
+                      >
+                        <span className="codex-experimental-model-editor__menu-model-id">{model.model_id}</span>
+                        <span className="codex-experimental-model-editor__menu-status">{t("common.add")}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {availableChannels?.map((channel) => {
-                  const query = channelSearchQuery.trim().toLowerCase();
-                  const filtered = query
-                    ? channel.models.filter(
-                        (m) =>
-                          m.toLowerCase().includes(query) ||
-                          channel.namespace.toLowerCase().includes(query) ||
-                          channel.providerName.toLowerCase().includes(query),
-                      )
-                    : channel.models;
+                  const query = catalogQuery;
+                  const source = JSON.stringify(channel.discovery);
+                  const result = discoveredChannels[channel.id];
+                  const configured = new Set(channel.models.map((model) => model.toLowerCase()));
+                  const fetched = result?.source === source && channel.discovery ? result.models : [];
+                  const channelModels = [...channel.models, ...fetched.filter((model) => !configured.has(model.toLowerCase()))];
+                  const channelMatches = channel.namespace.toLowerCase().includes(query) || channel.providerName.toLowerCase().includes(query);
+                  const filtered = channelMatches ? channelModels : channelModels.filter((model) => model.toLowerCase().includes(query));
 
-                  if (filtered.length === 0 && query) return null;
+                  if (!channelMatches && filtered.length === 0) return null;
 
-                  const unaddedModels = channel.models.filter(
-                    (m) => !existingModelIds.has(`${channel.namespace}/${m}`.toLowerCase()),
+                  const unaddedModels = channelModels.filter(
+                    (m) => !existingModelIds.has(channelModelId(channel.namespace, m).toLowerCase()),
                   );
                   const allAdded = unaddedModels.length === 0;
 
@@ -958,14 +1088,14 @@ export function CodexExperimentalModelEditor({
                     <div className="codex-experimental-model-editor__channel-group" key={channel.id}>
                       <div className="codex-experimental-model-editor__channel-head">
                         <span className="codex-experimental-model-editor__channel-title">
-                          <span className="codex-experimental-model-editor__channel-ns">{channel.namespace}/</span>
+                          {channel.namespace && <span className="codex-experimental-model-editor__channel-ns">{channel.namespace}/</span>}
                           <span className="codex-experimental-model-editor__channel-name">{channel.providerName}</span>
                         </span>
-                        {allAdded ? (
+                        {channelModels.length === 0 ? null : allAdded ? (
                           <button
                             type="button"
                             className="codex-experimental-model-editor__channel-add-all is-remove"
-                            onClick={() => handleRemoveAllChannelModels(channel.namespace, channel.models)}
+                            onClick={() => handleRemoveAllChannelModels(channel.namespace, channelModels)}
                           >
                             {t("common.clearAll", "全部取消")}
                           </button>
@@ -973,17 +1103,32 @@ export function CodexExperimentalModelEditor({
                           <button
                             type="button"
                             className="codex-experimental-model-editor__channel-add-all"
-                            onClick={() => handleAddAllChannelModels(channel.namespace, unaddedModels)}
+                            onClick={() => handleAddAllChannelModels(channel, unaddedModels)}
                           >
-                            {t("codex.experimentalModelCatalog.models.addAll", "+ 全部 ({{count}})", {
+                            {t("codex.experimentalModelCatalog.models.addAll", {
                               count: unaddedModels.length,
                             })}
                           </button>
                         )}
                       </div>
 
+                      {channel.discovery && (
+                        <CodexProviderModelFetch
+                          {...channel.discovery}
+                          disabled={disabled}
+                          onModels={(ids) => setDiscoveredChannels((current) => ({
+                            ...current,
+                            [channel.id]: {
+                              source,
+                              models: Array.from(new Map(ids.filter((id) => isValidModelId(id) && isValidModelId(channelModelId(channel.namespace, id)))
+                                .map((id) => [id.toLowerCase(), id])).values()),
+                            },
+                          }))}
+                        />
+                      )}
+
                       {filtered.map((upstreamModel) => {
-                        const fullId = `${channel.namespace}/${upstreamModel}`;
+                        const fullId = channelModelId(channel.namespace, upstreamModel);
                         const isAdded = existingModelIds.has(fullId.toLowerCase());
                         return (
                           <button
@@ -992,8 +1137,9 @@ export function CodexExperimentalModelEditor({
                             className={`codex-experimental-model-editor__add-menu-item${
                               isAdded ? " is-added" : ""
                             }`}
-                            onClick={() => handleToggleChannelModel(channel.namespace, upstreamModel)}
-                            title={isAdded ? t("common.clickToRemove", "点击取消选择") : t("common.clickToAdd", "点击添加模型")}
+                            onClick={() => handleToggleChannelModel(channel.namespace, upstreamModel,
+                              configured.has(upstreamModel.toLowerCase()) ? undefined : channel.id)}
+                            title={isAdded ? t("codex.experimentalModelCatalog.models.remove") : t("codex.experimentalModelCatalog.models.add")}
                           >
                             <span className="codex-experimental-model-editor__menu-item-left">
                               <span className="codex-experimental-model-editor__menu-checkbox">
@@ -1002,7 +1148,7 @@ export function CodexExperimentalModelEditor({
                               <span className="codex-experimental-model-editor__menu-model-id">{fullId}</span>
                             </span>
                             <span className="codex-experimental-model-editor__menu-status">
-                              {isAdded ? t("common.added", "已添加") : t("common.add", "+ 添加")}
+                              {isAdded ? t("codex.experimentalModelCatalog.models.added") : t("common.add", "+ 添加")}
                             </span>
                           </button>
                         );
@@ -1022,43 +1168,46 @@ export function CodexExperimentalModelEditor({
       </div>}
 
       <div
-        className={`codex-experimental-model-editor__table-head${
-          showModelSource ? " has-source" : ""
-        }`}
-        aria-hidden="true"
+        className={`codex-experimental-model-editor__list${draggingModelId ? " is-sorting" : ""}`}
+        tabIndex={0}
+        role="region"
+        aria-label={t("codex.experimentalModelCatalog.models.title")}
       >
-        <span className="codex-experimental-model-editor__drag-head" />
-        <span>
-          {t("codex.experimentalModelCatalog.models.modelId", "模型 ID")}
-        </span>
-        <span>
-          {t("codex.experimentalModelCatalog.models.displayName", "展示名")}
-        </span>
-        {showModelSource && (
-          <span>{t("codex.experimentalModelCatalog.models.source", "来源")}</span>
-        )}
-        <span>
-          {t("codex.experimentalModelCatalog.models.reasoning", "推理强度")}
-        </span>
-        <span>{t("codex.experimentalModels.defaultReasoning")}</span>
-        <span>
-          {t(
-            "codex.experimentalModelCatalog.models.contextConfig",
-            "上下文与压缩",
+        <div
+          className={`codex-experimental-model-editor__table-head${
+            showModelSource ? " has-source" : ""
+          }`}
+          aria-hidden="true"
+        >
+          <span className="codex-experimental-model-editor__drag-head" />
+          <span>
+            {t("codex.experimentalModelCatalog.models.modelId", "模型 ID")}
+          </span>
+          <span>
+            {t("codex.experimentalModelCatalog.models.displayName", "展示名")}
+          </span>
+          {showModelSource && (
+            <span>{t("codex.experimentalModelCatalog.models.source")}</span>
           )}
-        </span>
-        <span>
-          {t("codex.experimentalModelCatalog.models.operation", "操作")}
-        </span>
-      </div>
-
-      <div
-        className={`codex-experimental-model-editor__list${
-          draggingModelId ? " is-sorting" : ""
-        }`}
-      >
+          <span>
+            {t("codex.experimentalModelCatalog.models.reasoning", "推理强度")}
+          </span>
+          <span title={t("codex.experimentalModels.defaultReasoning")}>{t("codex.experimentalModels.defaultReasoning")}</span>
+          <span title={t("codex.experimentalModels.ultraReasoning")}>{t("codex.experimentalModels.ultraReasoning")}</span>
+          <span>
+            {t(
+              "codex.experimentalModelCatalog.models.contextConfig",
+              "上下文与压缩",
+            )}
+          </span>
+          <span>
+            {t("codex.experimentalModelCatalog.models.operation", "操作")}
+          </span>
+        </div>
         {models.map((model, index) => {
           const source = resolveModelSource?.(model.model_id);
+          const supportedEfforts = effectiveEfforts[model.model_id];
+          const supportsUltra = supportedEfforts?.includes("ultra");
           return (
           <div
             className={`codex-experimental-model-editor__row${
@@ -1139,21 +1288,12 @@ export function CodexExperimentalModelEditor({
               {showModelSource && (
                 <div className="codex-experimental-model-editor__source">
                   <span className="codex-experimental-model-editor__field-label">
-                    {t("codex.experimentalModelCatalog.models.source", "来源")}
+                    {t("codex.experimentalModelCatalog.models.source")}
                   </span>
-                  {source ? (
-                    <span
-                      className="codex-experimental-model-editor__source-badge"
-                      data-kind={source.kind}
-                      title={source.label}
-                    >
-                      {source.label}
-                    </span>
-                  ) : (
-                    <span className="codex-experimental-model-editor__source-badge" data-kind="subscription">
-                      {t("instances.form.modelRouting.subscriptionSource", "订阅")}
-                    </span>
-                  )}
+                  {source && <ModelSourceBadge
+                    className="codex-experimental-model-editor__source-badge"
+                    source={source}
+                  />}
                 </div>
               )}
               <div
@@ -1171,13 +1311,16 @@ export function CodexExperimentalModelEditor({
                     type="button"
                     className="codex-experimental-model-editor__reasoning-trigger"
                     onClick={() => {
-                      setPickerMenuStyle(null);
-                      setOpenContextIndex(null);
-                      setOpenReasoningIndex((current) =>
-                        current === index ? null : index,
-                      );
+                      if (openReasoningIndex === index) closePicker();
+                      else openPicker("reasoning", index);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                      event.preventDefault();
+                      openPicker("reasoning", index);
                     }}
                     disabled={disabled}
+                    aria-haspopup="listbox"
                     aria-expanded={openReasoningIndex === index}
                     title={
                       model.reasoning_efforts?.length
@@ -1201,9 +1344,16 @@ export function CodexExperimentalModelEditor({
                   {pickerOpen && openReasoningIndex === index && createPortal(
                     <div className="codex-experimental-model-editor__reasoning-menu"
                       ref={pickerMenuRef}
+                      role="listbox"
+                      aria-label={t("codex.experimentalModelCatalog.models.reasoning")}
+                      aria-multiselectable="true"
+                      onKeyDown={handlePickerKeyDown}
                       style={{ ...pickerMenuStyle, visibility: pickerMenuStyle ? "visible" : "hidden" }}>
                       <button
                         type="button"
+                        role="option"
+                        aria-selected={!model.reasoning_efforts?.length}
+                        tabIndex={-1}
                         className={`codex-experimental-model-editor__reasoning-option${
                           !model.reasoning_efforts?.length
                             ? " is-selected"
@@ -1231,6 +1381,9 @@ export function CodexExperimentalModelEditor({
                           <button
                             key={effort}
                             type="button"
+                            role="option"
+                            aria-selected={selected}
+                            tabIndex={-1}
                             className={`codex-experimental-model-editor__reasoning-option${
                               selected
                                 ? " is-selected"
@@ -1257,10 +1410,10 @@ export function CodexExperimentalModelEditor({
                   )}
                 </div>
               </div>
-              <div className="codex-experimental-model-editor__default-effort" title={t("codex.experimentalModels.defaultReasoningHint")}>
+              <div className="codex-experimental-model-editor__effort" title={t("codex.experimentalModels.defaultReasoningHint")}>
                 <span className="codex-experimental-model-editor__field-label">{t("codex.experimentalModels.defaultReasoning")}</span>
                 <SingleSelectDropdown value={model.default_reasoning_effort ?? ""}
-                  className="codex-experimental-model-default-effort-select"
+                  className="codex-experimental-model-effort-select"
                   options={[{ value: "", label: t("codex.experimentalModels.defaultReasoningFollow") },
                     ...sortCodexReasoningEfforts(effectiveEfforts[model.model_id] ?? model.reasoning_efforts ?? []).map((effort) => ({ value: effort, label: reasoningLabel(effort) }))]}
                   disabled={disabled || reasoningLoadFailed || !effectiveEfforts[model.model_id]}
@@ -1269,6 +1422,26 @@ export function CodexExperimentalModelEditor({
                     ? { ...item, default_reasoning_effort: value ? value as CodexReasoningEffort : undefined } : item))} />
                 {model.default_reasoning_effort && effectiveEfforts[model.model_id] && !effectiveEfforts[model.model_id].includes(model.default_reasoning_effort)
                   && <small role="alert" className="codex-experimental-model-editor__error">{t("codex.experimentalModels.defaultReasoningInvalid")}</small>}
+              </div>
+              <div className="codex-experimental-model-editor__effort">
+                <span className="codex-experimental-model-editor__field-label">{t("codex.experimentalModels.ultraReasoning")}</span>
+                <SingleSelectDropdown
+                  value={model.ultra_reasoning_effort ?? ""}
+                  className="codex-experimental-model-effort-select"
+                  options={[{ value: "", label: supportsUltra || model.ultra_reasoning_effort
+                    ? t("codex.experimentalModels.defaultReasoningFollow")
+                    : "—" },
+                    ...sortCodexReasoningEfforts(supportedEfforts ?? [])
+                      .filter((effort) => supportsUltra && effort !== "ultra")
+                      .map((effort) => ({ value: effort, label: reasoningLabel(effort) }))]}
+                  disabled={disabled || (!supportsUltra && !model.ultra_reasoning_effort)}
+                  ariaLabel={t("codex.experimentalModels.ultraReasoning")}
+                  onChange={(value) => onChange(models.map((item, itemIndex) => itemIndex === index
+                    ? { ...item, ultra_reasoning_effort: value ? value as CodexReasoningEffort : undefined } : item))}
+                />
+                {model.ultra_reasoning_effort && supportedEfforts
+                  && (!supportsUltra || !supportedEfforts.includes(model.ultra_reasoning_effort))
+                  && <small role="alert" className="codex-experimental-model-editor__error">{t("codex.experimentalModels.ultraReasoningInvalid")}</small>}
               </div>
               <div
                 className="codex-experimental-model-editor__context"
@@ -1285,13 +1458,16 @@ export function CodexExperimentalModelEditor({
                     type="button"
                     className="codex-experimental-model-editor__context-trigger"
                     onClick={() => {
-                      setPickerMenuStyle(null);
-                      setOpenReasoningIndex(null);
-                      setOpenContextIndex((current) =>
-                        current === index ? null : index,
-                      );
+                      if (openContextIndex === index) closePicker();
+                      else openPicker("context", index);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                      event.preventDefault();
+                      openPicker("context", index);
                     }}
                     disabled={disabled}
+                    aria-haspopup="listbox"
                     aria-expanded={openContextIndex === index}
                     title={contextLabel(model)}
                   >
@@ -1301,6 +1477,9 @@ export function CodexExperimentalModelEditor({
                   {pickerOpen && openContextIndex === index && createPortal(
                     <div className="codex-experimental-model-editor__context-menu"
                       ref={pickerMenuRef}
+                      role="listbox"
+                      aria-label={t("codex.experimentalModelCatalog.models.contextConfig")}
+                      onKeyDown={handlePickerKeyDown}
                       style={{ ...pickerMenuStyle, visibility: pickerMenuStyle ? "visible" : "hidden" }}>
                       {(
                         [
@@ -1325,6 +1504,9 @@ export function CodexExperimentalModelEditor({
                         <button
                           key={preset}
                           type="button"
+                          role="option"
+                          aria-selected={resolveContextPreset(model) === preset}
+                          tabIndex={-1}
                           className={`codex-experimental-model-editor__context-option${
                             resolveContextPreset(model) === preset
                               ? " is-selected"
@@ -1414,6 +1596,7 @@ export function CodexExperimentalModelEditor({
           );
         })}
       </div>
+      {embeddedCatalogNotice}
       <p className="codex-experimental-model-editor__hint">
         {t(
           "codex.experimentalModelCatalog.models.inheritHint",
@@ -1424,135 +1607,101 @@ export function CodexExperimentalModelEditor({
   );
 
   if (mode === "summary") {
+    const modelLabel = t("codex.experimentalModelCatalog.models.model");
+    const detailLabels = [
+      t("codex.experimentalModelCatalog.models.reasoning"),
+      t("codex.experimentalModels.defaultReasoning"),
+      t("codex.experimentalModels.ultraReasoning"),
+      t("codex.experimentalModelCatalog.models.contextConfig"),
+    ];
+    const defaultLabel = t("codex.experimentalModelCatalog.models.default");
+    const follow = t("codex.experimentalModels.defaultReasoningFollow");
     return (
       <>
         <div className="codex-experimental-model-summary">
           <div className="codex-experimental-model-summary__header">
-            <span>
-              {t("codex.experimentalModelCatalog.models.title", "模型列表")}
-            </span>
+            <span>{t("codex.experimentalModelCatalog.models.title")} · {models.length}</span>
             <div className="codex-experimental-model-editor__header-actions">
-            {transferButton}
-            <button
-              type="button"
-              className="codex-experimental-model-summary__manage"
-              onClick={() => setManagerOpen(true)}
-              disabled={disabled}
-            >
-              {t("codex.experimentalModelCatalog.models.manage", "管理")}
-            </button>
+              {transferButton}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm codex-experimental-model-summary__manage"
+                onClick={() => setManagerOpen(true)}
+                disabled={disabled}
+              >
+                {t("codex.experimentalModelCatalog.models.manage")}
+              </button>
             </div>
           </div>
-          <div
-            className={`codex-experimental-model-summary__table-head${
-              showModelSource ? " has-source" : ""
-            }`}
-            aria-hidden="true"
-          >
-            <span className="codex-experimental-model-editor__drag-head" />
-            <span>
-              {t("codex.experimentalModelCatalog.models.modelId", "模型 ID")}
-            </span>
-            <span>
-              {t("codex.experimentalModelCatalog.models.displayName", "展示名")}
-            </span>
-            {showModelSource && (
-              <span>{t("codex.experimentalModelCatalog.models.source", "来源")}</span>
-            )}
-            <span>
-              {t("codex.experimentalModelCatalog.models.reasoning", "推理强度")}
-            </span>
-            <span>{t("codex.experimentalModels.defaultReasoning")}</span>
-            <span>
-              {t(
-                "codex.experimentalModelCatalog.models.contextConfig",
-                "上下文与压缩",
-              )}
-            </span>
-            <span>
-              {t("codex.experimentalModelCatalog.models.default", "默认")}
-            </span>
-          </div>
-          <div
-            className={`codex-experimental-model-summary__list${
-              draggingModelId ? " is-sorting" : ""
-            }`}
-          >
-            {models.map((model, index) => {
-              const source = resolveModelSource?.(model.model_id);
-              return (
-              <div
-                className={`codex-experimental-model-summary__row${
-                  showModelSource ? " has-source" : ""
-                }${
-                  draggingModelId === model.model_id ? " is-dragging" : ""
-                }`}
-                key={rowKey(model)}
-                onMouseEnter={() => handleReorderDragMove(index)}
-              >
-                <button
-                  type="button"
-                  className="codex-experimental-model-editor__drag-handle"
-                  disabled={disabled}
-                  onMouseDown={(event) =>
-                    handleReorderDragStart(event, model.model_id)
-                  }
-                  title={t(
-                    "platformLayout.dragHandleLabel",
-                    "拖动排序",
-                  )}
-                  aria-label={t(
-                    "platformLayout.dragHandleLabel",
-                    "拖动排序",
-                  )}
-                >
-                  <GripVertical size={12} strokeWidth={1.75} />
-                </button>
-                <code>{model.model_id}</code>
-                <span className="codex-experimental-model-summary__name">
-                  {model.display_name || model.model_id}
-                </span>
-                {showModelSource && (
-                  <span
-                    className="codex-experimental-model-summary__source"
-                    data-kind={source?.kind ?? "subscription"}
-                    title={source?.label ?? t("instances.form.modelRouting.subscriptionSource", "订阅")}
-                  >
-                    {source?.label ?? t("instances.form.modelRouting.subscriptionSource", "订阅")}
-                  </span>
-                )}
-                <span className="codex-experimental-model-summary__reasoning">
-                  {model.reasoning_efforts?.length
-                    ? sortCodexReasoningEfforts(model.reasoning_efforts).map(reasoningLabel).join("、")
-                    : t(
-                        "codex.experimentalModelCatalog.models.followOfficial",
-                        "跟随官方",
-                      )}
-                </span>
-                <span className="codex-experimental-model-summary__reasoning">
-                  {model.default_reasoning_effort ? reasoningLabel(model.default_reasoning_effort)
-                    : t("codex.experimentalModels.defaultReasoningFollow")}
-                </span>
-                <span className="codex-experimental-model-summary__context">
-                  {contextLabel(model)}
-                </span>
-                <span
-                  className={`codex-experimental-model-summary__default${
-                    defaultModelId === model.model_id ? " is-active" : ""
-                  }`}
-                >
-                  {defaultModelId === model.model_id
-                    ? t("codex.experimentalModelCatalog.models.default", "默认")
-                    : "—"}
-                </span>
+          {embeddedCatalogNotice}
+          {models.length === 0 ? (
+            <p className="codex-experimental-model-editor__hint">{t("common.noData")}</p>
+          ) : (
+            <div className={`codex-experimental-model-summary__list${draggingModelId ? " is-sorting" : ""}`}
+              tabIndex={0} role="region" aria-label={t("codex.experimentalModelCatalog.models.title")}>
+              <div className={`codex-experimental-model-summary__table-head${showModelSource ? " has-source" : ""}`}
+                aria-hidden="true">
+                <span />
+                <span title={modelLabel}>{modelLabel}</span>
+                {showModelSource && <span>{t("codex.experimentalModelCatalog.models.source")}</span>}
+                {detailLabels.map((label, index) => <span key={index} title={label}>{label}</span>)}
               </div>
-              );
-            })}
-          </div>
+              {models.map((model, index) => {
+                const source = resolveModelSource?.(model.model_id);
+                const name = model.display_name || model.model_id;
+                const details = [
+                  model.reasoning_efforts?.length
+                    ? sortCodexReasoningEfforts(model.reasoning_efforts).map(reasoningLabel).join("、")
+                    : t("codex.experimentalModelCatalog.models.followOfficial"),
+                  model.default_reasoning_effort ? reasoningLabel(model.default_reasoning_effort) : follow,
+                  model.ultra_reasoning_effort ? reasoningLabel(model.ultra_reasoning_effort)
+                    : effectiveEfforts[model.model_id]?.includes("ultra") ? follow : "—",
+                  contextLabel(model),
+                ];
+                return (
+                  <div
+                    className={`codex-experimental-model-summary__row${showModelSource ? " has-source" : ""}${draggingModelId === model.model_id ? " is-dragging" : ""}`}
+                    key={rowKey(model)}
+                    onMouseEnter={() => handleReorderDragMove(index)}
+                  >
+                    <button
+                      type="button"
+                      className="codex-experimental-model-editor__drag-handle"
+                      disabled={disabled}
+                      onMouseDown={(event) => handleReorderDragStart(event, model.model_id)}
+                      title={t("platformLayout.dragHandleLabel")}
+                      aria-label={t("platformLayout.dragHandleLabel")}
+                    >
+                      <GripVertical size={12} strokeWidth={1.75} />
+                    </button>
+                    <div className="codex-experimental-model-summary__identity">
+                      <div>
+                        <strong title={name}>{name}</strong>
+                        {defaultModelId === model.model_id && (
+                          <span role="img" title={defaultLabel} aria-label={defaultLabel}>
+                            <Star size={12} fill="currentColor" aria-hidden="true" />
+                          </span>
+                        )}
+                      </div>
+                      {model.model_id !== name && <code title={model.model_id}>{model.model_id}</code>}
+                    </div>
+                    {source && <ModelSourceBadge className="codex-experimental-model-summary__source" source={source} />}
+                    {details.map((value, column) => (
+                      <span className="codex-experimental-model-summary__detail" key={column}
+                        title={`${detailLabels[column]} · ${value}`}>
+                        <span>{detailLabels[column]}</span>
+                        <span>{value}</span>
+                      </span>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
         {managerOpen && (
           <div className="codex-experimental-model-manager-overlay">
-            <div
+            <DialogSurface onDismiss={() => setManagerOpen(false)}
               className="codex-experimental-model-manager-modal"
               role="dialog"
               aria-modal="true"
@@ -1572,7 +1721,7 @@ export function CodexExperimentalModelEditor({
                 </button>
               </div>
               {editorContent}
-            </div>
+            </DialogSurface>
           </div>
         )}
         {customContextDraft && (

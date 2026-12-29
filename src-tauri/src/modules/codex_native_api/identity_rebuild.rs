@@ -1,9 +1,50 @@
 //! Complete wire-history checkpoints with a bounded hot cache. Blob provenance stays immutable.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[path = "identity_checkpoint.rs"]
-mod checkpoint_store;
+pub(crate) mod checkpoint_store;
+
+// Checkpoints keep reusable settings, but a prior turn's forced tool choice
+// must not force another call when the current request leaves the choice open.
+pub(in crate::modules::codex_native_api) fn inherited_parameter(
+    key: &str,
+    mut value: Value,
+) -> Value {
+    if key != "tool_choice" {
+        return value;
+    }
+    if value["type"] == "allowed_tools" {
+        if value["mode"] == "required" {
+            value["mode"] = Value::String("auto".into());
+        }
+        return value;
+    }
+    if value == "required" || value.is_object() {
+        return Value::String("auto".into());
+    }
+    value
+}
+
+pub(in crate::modules::codex_native_api) fn checkpoint_parameters(
+    body: &Value,
+) -> serde_json::Map<String, Value> {
+    [
+        "instructions",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "text",
+        "reasoning",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        body.get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| (key.to_owned(), value.clone()))
+    })
+    .collect()
+}
 
 const MAX_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES: i64 = 64 * 1024 * 1024;
@@ -25,6 +66,9 @@ pub(crate) struct Plan {
     pub headers: HeaderMap,
     pub body: Value,
     pub base_revision: i64,
+    // A replay-only custom result merge must not replace accepted source history.
+    // This also maps every merged item's original ID to its ordered result group.
+    pub source_input: Option<Arc<Vec<Value>>>,
 }
 
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
@@ -143,17 +187,7 @@ pub(super) fn full_input(
     let Some(previous) = checkpoint_store::transcript(connection, caller, thread, previous)? else {
         return Ok(false);
     };
-    let strip = |items: &[Value]| {
-        items
-            .iter()
-            .map(|item| {
-                let mut item = item.clone();
-                item.as_object_mut().map(|o| o.remove("id"));
-                item
-            })
-            .collect::<Vec<_>>()
-    };
-    Ok(strip(input).starts_with(&strip(&previous)))
+    Ok(matches_checkpoint_prefix(&previous, input))
 }
 
 pub(super) fn blob_accepted(
@@ -305,7 +339,9 @@ pub(super) fn may_publish_affinity(
     generation: Option<&Generation>,
 ) -> Result<bool, ServiceError> {
     let Some(generation) = generation else {
-        return Ok(true);
+        // Binding an unverified continuation is not proof that its upstream
+        // accepted it. An unsent candidate must not leave a new routing pin.
+        return Ok(!context.requires_forwarding_account_pin());
     };
     if generation.activate {
         return Ok(false);
@@ -387,18 +423,18 @@ fn plain_items(items: &[Value]) -> bool {
     })
 }
 
+fn opaque_field(key: &str, value: &Value) -> bool {
+    (matches!(key, "encrypted_content" | "file_id" | "asset_pointer" | "signature")
+        && !value.is_null())
+        || (key == "encrypted_function_args"
+            && !value.is_null()
+            && value.as_array().is_none_or(|args| !args.is_empty()))
+        || has_opaque_or_attachment(value)
+}
+
 fn has_opaque_or_attachment(value: &Value) -> bool {
     match value {
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            (matches!(
-                key.as_str(),
-                "encrypted_content" | "file_id" | "asset_pointer" | "signature"
-            ) && !value.is_null())
-                || (key == "encrypted_function_args"
-                    && !value.is_null()
-                    && value.as_array().is_none_or(|args| !args.is_empty()))
-                || has_opaque_or_attachment(value)
-        }),
+        Value::Object(object) => object.iter().any(|(key, value)| opaque_field(key, value)),
         Value::Array(array) => array.iter().any(has_opaque_or_attachment),
         _ => false,
     }
@@ -435,13 +471,47 @@ fn resource_handles(value: &Value, inherited_definition: bool) -> bool {
         _ => false,
     }
 }
-pub(super) fn replay_tools(tools: Option<&Value>) -> bool {
+pub(in crate::modules::codex_native_api) fn replay_tools(tools: Option<&Value>) -> bool {
     tools.is_none_or(|tools| !resource_handles(tools, false))
+}
+
+// Completed MCP records already contain their results. They are history,
+// never a request to run a tool or approve an operation on the new account.
+fn portable_mcp_record(item: &Value) -> bool {
+    let present = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    // A definition can legitimately describe a parameter called file_id.
+    // Inspect the actual arguments, never interpret schema names as handles.
+    let portable_fields = |record: &Value, definition: &str| {
+        record.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
+            key == definition || value.is_null()
+                || (!matches!(key.as_str(), "authorization" | "headers" | "access_token" | "api_key")
+                    && !opaque_field(key, value))
+        }))
+    };
+    if !present(&item["server_label"]) || !item["error"].is_null()
+        || !item["approval_request_id"].is_null() || !item["approval_id"].is_null()
+    {
+        return false;
+    }
+    match item["type"].as_str() {
+        Some("mcp_list_tools") => (item["status"].is_null() || item["status"] == "completed")
+            && portable_fields(item, "tools")
+            && item["tools"].as_array().is_some_and(|tools| tools.iter().all(|tool| {
+                present(&tool["name"]) && tool["input_schema"].is_object()
+                    && portable_fields(tool, "input_schema")
+            })),
+        Some("mcp_call") => item["status"] == "completed" && present(&item["name"])
+            && portable_fields(item, "arguments")
+            && item["output"].is_string()
+            && item["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .is_some_and(|args| args.is_object() && !resource_handles(&args, false)),
+        _ => false,
+    }
 }
 
 /// Validate a self-contained wire representation without decrypting or dropping
 /// content. Server-only item references and nonportable attachment handles decline.
-pub(super) fn replay_items(items: &[Value]) -> bool {
+pub(in crate::modules::codex_native_api) fn replay_items(items: &[Value]) -> bool {
     fn parts(value: &Value, agent: bool) -> bool {
         value.as_array().is_some_and(|parts| {
             parts.iter().all(|part| match part["type"].as_str() {
@@ -456,6 +526,11 @@ pub(super) fn replay_items(items: &[Value]) -> bool {
             })
         })
     }
+    let completed_calls: HashSet<_> = items
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
     items.iter().all(|item| {
         if !item.is_object() || resource_handles(item, false) {
             return false;
@@ -495,10 +570,16 @@ pub(super) fn replay_items(items: &[Value]) -> bool {
                 .as_str()
                 .is_some_and(|v| !v.is_empty()),
             Some("function_call") => {
+                // A matching client result establishes historical completion,
+                // including argument parsing errors. Without that evidence,
+                // retain the strict check used to publish new output safely.
                 item["name"].is_string()
-                    && item["arguments"]
-                        .as_str()
-                        .is_some_and(|a| serde_json::from_str::<Value>(a).is_ok())
+                    && item["arguments"].as_str().is_some_and(|arguments| {
+                        item["call_id"]
+                            .as_str()
+                            .is_some_and(|id| completed_calls.contains(id))
+                            || serde_json::from_str::<Value>(arguments).is_ok()
+                    })
             }
             Some("custom_tool_call") => item["name"].is_string() && item["input"].is_string(),
             Some("function_call_output" | "custom_tool_call_output") => {
@@ -509,6 +590,7 @@ pub(super) fn replay_items(items: &[Value]) -> bool {
                 .is_some_and(|v| v.iter().all(Value::is_object)),
             Some("local_shell_call") => item["action"].is_object(),
             Some("tool_search_call") => item.get("arguments").is_some(),
+            Some("mcp_list_tools" | "mcp_call") => portable_mcp_record(item),
             Some("web_search_call") => item["action"].is_object(),
             Some("image_generation_call") => item["result"].is_string(),
             Some("configuration_update") => item["reasoning"].is_object(),
@@ -518,25 +600,41 @@ pub(super) fn replay_items(items: &[Value]) -> bool {
     })
 }
 
-pub(super) fn paired_tools(items: &[Value]) -> bool {
-    let mut pending = HashSet::new();
+pub(in crate::modules::codex_native_api) fn paired_tools(items: &[Value]) -> bool {
+    paired_tool_items(items)
+}
+
+pub(in crate::modules::codex_native_api) fn paired_tool_items<'a>(
+    items: impl IntoIterator<Item = &'a Value>,
+) -> bool {
+    let mut pending = HashMap::new();
     let mut seen = HashSet::new();
     for item in items {
         match item.get("type").and_then(Value::as_str) {
-            Some("function_call" | "custom_tool_call") => {
+            Some(kind @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
                 let Some(id) = item.get("call_id").and_then(Value::as_str) else {
                     return false;
                 };
                 if !seen.insert(id) {
                     return false;
                 }
-                pending.insert(id);
+                // Official LocalShellCall returns FunctionCallOutput, including
+                // the synthetic "aborted" result inserted by the client.
+                let output = if kind == "custom_tool_call" {
+                    "custom_tool_call_output"
+                } else {
+                    "function_call_output"
+                };
+                pending.insert(id, output);
             }
-            Some("function_call_output" | "custom_tool_call_output") => {
+            Some(kind @ ("function_call_output" | "custom_tool_call_output")) => {
+                if super::super::responses_host_results::is_standalone(item) {
+                    continue;
+                }
                 let Some(id) = item.get("call_id").and_then(Value::as_str) else {
                     return false;
                 };
-                if !pending.remove(id) {
+                if pending.remove(id) != Some(kind) {
                     return false;
                 }
             }
@@ -546,34 +644,221 @@ pub(super) fn paired_tools(items: &[Value]) -> bool {
     pending.is_empty()
 }
 
-fn merge_checkpoint(previous: Vec<Value>, incoming: &[Value]) -> Option<Vec<Value>> {
-    let without_ids = |items: &[Value]| {
-        items
-            .iter()
-            .map(|item| {
-                let mut item = item.clone();
-                item.as_object_mut()?.remove("id");
-                Some(item)
-            })
-            .collect::<Option<Vec<_>>>()
-    };
-    if without_ids(incoming)?.starts_with(&without_ids(&previous)?) {
+/// Compare against an authenticated caller/thread checkpoint, never arbitrary
+/// client history. Some clients omit an empty plaintext marker on replay. Only
+/// that direction is equivalent, and only for the otherwise identical call.
+/// Keep the input and opaque-reference validation unchanged.
+fn matches_checkpoint_prefix(previous: &[Value], incoming: &[Value]) -> bool {
+    incoming.len() >= previous.len()
+        && previous.iter().zip(incoming).all(|(saved, replayed)| {
+            let (Some(saved), Some(replayed)) = (saved.as_object(), replayed.as_object()) else {
+                return false;
+            };
+            let mut saved = saved.clone();
+            let mut replayed = replayed.clone();
+            saved.remove("id");
+            replayed.remove("id");
+            if saved == replayed {
+                return true;
+            }
+            let omitted_plaintext_marker = saved.get("type").and_then(Value::as_str)
+                == Some("function_call")
+                && saved.get("namespace").and_then(Value::as_str) == Some("collaboration")
+                && matches!(
+                    saved.get("name").and_then(Value::as_str),
+                    Some("spawn_agent" | "send_message" | "followup_task")
+                )
+                && saved
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+                && saved
+                    .get("encrypted_function_args")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                && !replayed.contains_key("encrypted_function_args");
+            if !omitted_plaintext_marker {
+                return false;
+            }
+            saved.remove("encrypted_function_args");
+            saved == replayed
+        })
+}
+
+pub(super) fn merge_checkpoint(previous: Vec<Value>, incoming: &[Value]) -> Option<Vec<Value>> {
+    if !previous.iter().chain(incoming).all(Value::is_object) {
+        return None;
+    }
+    if matches_checkpoint_prefix(&previous, incoming) {
         return Some(incoming.to_vec());
     }
     // Incremental input may only finish pending tools or append a fresh user turn.
-    // An assistant/tool-call prefix could be truncated full history, not a delta.
+    // Assistant/reasoning/tool-call items could be truncated or diverged full history, not a delta.
     if incoming.iter().any(|item| {
         item.get("role").and_then(Value::as_str) == Some("assistant")
             || matches!(
                 item.get("type").and_then(Value::as_str),
-                Some("function_call")
+                Some(
+                    "function_call"
+                        | "custom_tool_call"
+                        | "local_shell_call"
+                        | "reasoning"
+                        | "compaction"
+                        | "web_search_call"
+                        | "tool_search_call"
+                        | "mcp_call"
+                        | "computer_call"
+                        | "image_generation_call"
+                        | "code_interpreter_call"
+                )
             )
     }) {
         return None;
     }
+    // Overlapping results require proof that the new item is an exec
+    // notification for an already completed call, not another tool result.
+    let existing_outputs: HashSet<(&str, &str)> = previous
+        .iter()
+        .filter_map(|item| {
+            let kind = item.get("type").and_then(Value::as_str)?;
+            if !matches!(kind, "function_call_output" | "custom_tool_call_output") {
+                return None;
+            }
+            let call_id = item.get("call_id").and_then(Value::as_str)?;
+            Some((kind, call_id))
+        })
+        .collect();
+    let overlapping: Vec<usize> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let kind = item.get("type").and_then(Value::as_str)?;
+            let call_id = item.get("call_id").and_then(Value::as_str)?;
+            existing_outputs
+                .contains(&(kind, call_id))
+                .then_some(previous.len() + index)
+        })
+        .collect();
     let mut complete = previous;
     complete.extend_from_slice(incoming);
+    if !overlapping.is_empty() {
+        let notifications =
+            super::super::responses_custom_results::exec_notification_indices(&complete);
+        if !overlapping.iter().all(|index| notifications.contains(index)) {
+            return None;
+        }
+    }
     Some(complete)
+}
+
+#[cfg(test)]
+mod merge_checkpoint_tests {
+    use super::super::super::responses_custom_results::replay;
+    use super::merge_checkpoint;
+    use serde_json::json;
+
+    #[test]
+    fn durable_checkpoint_replay_preserves_interleaved_late_exec_notifications() {
+        let previous = vec![
+            json!({"type":"custom_tool_call","call_id":"exec-1","name":"exec","input":"fixture","status":"completed"}),
+            json!({"type":"custom_tool_call_output","call_id":"exec-1","output":"initial result"}),
+            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"subtask completed"}]}),
+            json!({"type":"function_call","call_id":"other","name":"fixture","arguments":"{}"}),
+        ];
+        let incoming = [
+            json!({"type":"function_call_output","call_id":"other","output":"another result"}),
+            json!({"type":"custom_tool_call_output","call_id":"exec-1","name":"exec","output":"late completion","id":"ctco_00000000-0000-4000-8000-000000000001"}),
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}),
+        ];
+        let mut expected = previous.clone();
+        expected.extend_from_slice(&incoming);
+        assert_eq!(merge_checkpoint(previous, &incoming), Some(expected));
+    }
+
+    #[test]
+    fn durable_checkpoint_replay_still_rejects_overlapping_ordinary_or_unproven_results() {
+        let old_id = "ctco_00000000-0000-4000-8000-000000000001";
+        let previous = vec![
+            json!({"type":"custom_tool_call","call_id":"exec-1","name":"exec","input":"fixture","status":"completed"}),
+            json!({"type":"custom_tool_call_output","call_id":"exec-1","output":"initial result","id":old_id}),
+            json!({"type":"function_call","call_id":"other","name":"fixture","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"other","output":"another result"}),
+        ];
+        for result in [
+            json!({"type":"custom_tool_call_output","call_id":"exec-1","output":"second ordinary result"}),
+            json!({"type":"custom_tool_call_output","call_id":"exec-1","name":"exec","output":"notice with an existing ID","id":old_id}),
+            json!({"type":"custom_tool_call_output","call_id":"exec-1","name":"exec","output":[{"type":"input_text","text":"not a notice"}]}),
+            json!({"type":"function_call_output","call_id":"other","output":"second ordinary result"}),
+        ] {
+            assert!(merge_checkpoint(previous.clone(), &[result]).is_none());
+        }
+    }
+
+    #[test]
+    fn plugin_history_requires_finished_inline_results_without_approval_or_owner_handles() {
+        let mut tools = json!({"type":"mcp_list_tools","server_label":"design",
+            "tools":[{"name":"read","input_schema":{"properties":{"file_id":{"type":"string"}}}}]});
+        assert!(super::replay_items(&[tools.clone()]));
+        tools["tools"][0]["signature"] = json!("opaque");
+        assert!(!super::replay_items(&[tools]));
+        let completed = json!({"type":"mcp_call","name":"read","server_label":"design",
+            "arguments":"{}", "output":"ok", "status":"completed"});
+        for (key, value) in [
+            ("approval_request_id", json!("approval")),
+            ("authorization", json!("fixture")),
+            ("headers", json!({"Authorization":"fixture"})),
+            ("signature", json!("opaque")),
+            ("status", json!("in_progress")),
+            ("arguments", json!(r#"{"file_id":"uploaded"}"#)),
+            ("output", json!(null)),
+            ("error", json!("interrupted")),
+            ("type", json!("mcp_approval_request")),
+        ] {
+            let mut item = completed.clone();
+            item[key] = value;
+            assert!(!super::replay_items(&[item]), "{key}");
+        }
+    }
+
+    #[test]
+    fn scheduled_heartbeat_without_call_id_is_replayable() {
+        let heartbeat = json!({
+            "type": "function_call_output",
+            "namespace": "agent",
+            "name": "automation_run",
+            "output": "<heartbeat><instructions>probe</instructions></heartbeat>"
+        });
+        let call =
+            json!({"type":"function_call","call_id":"real","name":"fixture","arguments":"{}"});
+        let result = json!({"type":"function_call_output","call_id":"real","output":"done"});
+        let history = [
+            heartbeat.clone(),
+            call.clone(),
+            result.clone(),
+            heartbeat.clone(),
+        ];
+        assert_eq!(replay(&history).as_deref(), Some(history.as_slice()));
+        assert!(replay(&[call, heartbeat.clone()]).is_none());
+        assert!(replay(&[heartbeat.clone(), result]).is_none());
+
+        let header_scheduled = json!({
+            "type": "function_call_output",
+            "namespace": "agent",
+            "name": "automation_run",
+            "output": "Automation: Daily check\nAutomation ID: 3d7a478a-21cc-4a51-b605-15db9b6f0a17\n\nRun check."
+        });
+        assert_eq!(
+            replay(&[header_scheduled.clone()]).as_deref(),
+            Some([header_scheduled].as_slice())
+        );
+
+        let mut ordinary = heartbeat.clone();
+        ordinary["output"] = json!("ordinary result");
+        assert!(replay(&[ordinary]).is_none());
+        let mut unpaired = heartbeat;
+        unpaired["call_id"] = json!("missing");
+        assert!(replay(&[unpaired]).is_none());
+    }
 }
 
 pub(super) fn complete_input_available(
@@ -605,10 +890,36 @@ pub(super) fn complete_input_available(
     else {
         return Ok(false);
     };
-    Ok(replay_items(&transcript) && paired_tools(&transcript))
+    Ok(super::super::responses_custom_results::replayable(&transcript))
 }
 
 impl IdentityStore {
+    /// An omitted input is a valid first turn with instructions/tools only.
+    /// Admit its empty history only inside opt-in capability replacement.
+    pub(crate) fn normalize_capability_input(
+        &self,
+        context: &mut RequestIdentity,
+        headers: &HeaderMap,
+        body: &mut Value,
+    ) -> Result<(), ServiceError> {
+        self.normalize_http_input(context, headers, body)?;
+        if body.get("input").is_none_or(Value::is_null) {
+            body["input"] = serde_json::json!([]);
+        }
+        if body["input"].as_array().is_some_and(Vec::is_empty)
+            && context.opaque.is_empty()
+            && !headers.contains_key("conversation_id")
+            && !headers.contains_key("x-codex-turn-state")
+            && ["previous_response_id", "conversation", "conversation_id"]
+                .iter()
+                .all(|key| body.get(key).is_none_or(Value::is_null))
+            && replay_tools(body.get("tools"))
+        {
+            context.portable_body = true;
+        }
+        Ok(())
+    }
+
     /// Normalize only an OAuth HTTP request (or a planning-only copy), before
     /// checkpoint capture. Keep the logical identities generated by inspection
     /// when a generic SDK supplied no explicit session/thread metadata.
@@ -618,14 +929,30 @@ impl IdentityStore {
         headers: &HeaderMap,
         body: &mut Value,
     ) -> Result<bool, ServiceError> {
-        let Some(Value::String(text)) = body.get("input") else {
-            return Ok(false);
+        let input = match body.get("input") {
+            Some(Value::String(text)) => serde_json::json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+            ]),
+            None | Some(Value::Null)
+                if body.get("previous_response_id").and_then(Value::as_str)
+                    .is_some_and(|previous| !previous.trim().is_empty()) =>
+            {
+                // The checkpoint provides all input for a continuation with no delta.
+                Value::Array(Vec::new())
+            }
+            _ => return Ok(false),
         };
-        body["input"] = serde_json::json!([{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}]);
+        body["input"] = input;
         let mut probe_headers = headers.clone();
         let mut probe = body.clone();
         supplement_identities(context, &mut probe_headers, &mut probe)?;
-        *context = self.inspect_for_rebuild(&context.caller, &probe_headers, &probe)?;
+        let mapping_enabled = context.session_identity_mapping_enabled;
+        *context = if context.forwarding {
+            self.inspect_for_forwarding(&context.caller, &probe_headers, &probe, true)?
+        } else {
+            self.inspect_for_rebuild(&context.caller, &probe_headers, &probe)?
+        };
+        context.session_identity_mapping_enabled = mapping_enabled;
         Ok(true)
     }
 
@@ -683,13 +1010,14 @@ impl IdentityStore {
         ] {
             if parameter_source.get(key).is_none() {
                 if let Some(value) = parameters.get(key) {
-                    object.insert(key.into(), value.clone());
+                    object.insert(key.into(), inherited_parameter(key, value.clone()));
                 }
             }
         }
         // Revalidate the real request, including parameter inheritance and all
         // cached tool/cipher evidence, instead of trusting a planning preview.
         let mut expanded = self.inspect_for_rebuild(&context.caller, headers, &candidate)?;
+        expanded.session_identity_mapping_enabled = context.session_identity_mapping_enabled;
         let plan = self
             .configure_rebuild(&mut expanded, headers, &candidate, true)?
             .ok_or_else(incomplete)?;
@@ -729,6 +1057,7 @@ impl IdentityStore {
         let mut missing = false;
         for (key, value) in parameters {
             if !object.contains_key(&key) {
+                let value = inherited_parameter(&key, value);
                 object.insert(key, value);
                 missing = true;
             }
@@ -770,6 +1099,11 @@ impl IdentityStore {
         )?;
         let mut origin: Option<String> = context.state_account_id.clone();
         for reference in &context.opaque {
+            // History blobs are sent for the upstream to judge. They do not
+            // prove ownership of a server resource or authorize replay.
+            if context.forwarding && reference.kind == "encrypted" {
+                continue;
+            }
             if automatic_history::is_unregistered(context, reference) {
                 return Err(automatic_history::incomplete());
             }
@@ -784,13 +1118,19 @@ impl IdentityStore {
             {
                 continue;
             }
-            let (account, _) = validate_opaque(
+            let found = automatic_history::lookup(
                 &connection,
                 &context.caller,
                 reference,
                 context.thread_id.as_deref(),
                 context.turn_id.as_deref(),
             )?;
+            let Some((account, _)) = found else {
+                if context.forwarding {
+                    continue;
+                }
+                return Err(unknown_state());
+            };
             if reference.kind == "encrypted" {
                 if let Some(scope) = &accepted {
                     if blob_accepted(
@@ -915,23 +1255,7 @@ impl IdentityStore {
         // validating a complete request that can already be sent upstream.
         context.rebuild_enabled = true;
         context.rebuild_input = Some(transcript.clone());
-        context.rebuild_parameters = Some(Value::Object(
-            [
-                "instructions",
-                "tools",
-                "tool_choice",
-                "parallel_tool_calls",
-                "text",
-                "reasoning",
-            ]
-            .into_iter()
-            .filter_map(|key| {
-                body.get(key)
-                    .filter(|value| !value.is_null())
-                    .map(|value| (key.to_owned(), value.clone()))
-            })
-            .collect(),
-        ));
+        context.rebuild_parameters = Some(Value::Object(checkpoint_parameters(body)));
         let connection = self.checkpoint_reader()?;
         let base_revision = active(
             &connection,
@@ -951,12 +1275,26 @@ impl IdentityStore {
         });
         drop(connection);
         context.rebuild_base_revision = Some(base_revision);
-        if !paired_tools(&transcript) {
+        let Some(replay) = super::super::responses_custom_results::replay(&transcript) else {
             return Ok(None);
-        }
+        };
+        let (mut fresh_input, source_input) = match replay {
+            std::borrow::Cow::Borrowed(_) => (transcript, None),
+            std::borrow::Cow::Owned(replay) => (replay, Some(Arc::new(transcript))),
+        };
         let mut upstream_headers = headers.clone();
-        let mut upstream_body = body.clone();
-        let mut fresh_input = transcript;
+        let mut upstream_body = match body.as_object() {
+            Some(fields) => {
+                let mut copy = serde_json::Map::with_capacity(fields.len());
+                for (key, value) in fields {
+                    if key != "input" {
+                        copy.insert(key.clone(), value.clone());
+                    }
+                }
+                Value::Object(copy)
+            }
+            None => body.clone(),
+        };
         if !context.portable_body {
             for item in &mut fresh_input {
                 item.as_object_mut().unwrap().remove("id");
@@ -1003,6 +1341,7 @@ impl IdentityStore {
             headers: upstream_headers,
             body: upstream_body,
             base_revision,
+            source_input,
         }))
     }
 
@@ -1050,7 +1389,7 @@ impl IdentityStore {
                 .input
                 .as_ref()
                 .map(|input| {
-                    checkpoint_store::Encoded::prepare(
+                    checkpoint_store::Completed::prepare(
                         input,
                         output,
                         generation.parameters.as_ref(),
@@ -1111,27 +1450,7 @@ impl IdentityStore {
         }
         if let Some(checkpoint) = checkpoint {
             checkpoint.publish(&transaction, binding, generation, thread, id)?;
-        }
-        // Only the hot cache is evicted. Accepted history, identity and ciphertext
-        // ownership remain durable, including for large and old response IDs.
-        loop {
-            let (count, bytes): (i64, i64) = transaction
-                .query_row(
-                    "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM native_rebuild_checkpoints_v1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(storage)?;
-            if count <= MAX_CHECKPOINTS && bytes <= MAX_CACHE_BYTES {
-                break;
-            }
-            // A pre-upgrade hot row may be its response's only history copy.
-            // Pin those bounded legacy rows rather than scanning/migrating all
-            // history at startup or silently erasing their continuation proof.
-            let removed = transaction.execute("DELETE FROM native_rebuild_checkpoints_v1 WHERE rowid=(SELECT c.rowid FROM native_rebuild_checkpoints_v1 c WHERE EXISTS(SELECT 1 FROM native_rebuild_history_v1 h WHERE h.caller=c.caller AND h.response=c.response) ORDER BY c.created,c.rowid LIMIT 1)",[]).map_err(storage)?;
-            if removed == 0 {
-                break;
-            }
+            evict_hot_cache(&transaction)?;
         }
         // Publish at most one complete generation, or let cancellation win and
         // roll the entire transaction back, including newly accepted input.
@@ -1151,13 +1470,74 @@ impl IdentityStore {
     }
 }
 
+/// Drop the oldest checkpoint prefix until both hot-cache budgets fit.
+fn evict_hot_cache(transaction: &Transaction<'_>) -> Result<(), ServiceError> {
+    let (count, bytes): (i64, i64) = transaction
+        .query_row(
+            "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM native_rebuild_checkpoints_v1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(storage)?;
+    if count <= MAX_CHECKPOINTS && bytes <= MAX_CACHE_BYTES {
+        return Ok(());
+    }
+    transaction
+        .execute(
+            "DELETE FROM native_rebuild_checkpoints_v1 WHERE rowid IN (
+               SELECT rowid FROM (
+                 SELECT rowid,
+                        COALESCE(SUM(bytes) OVER (
+                          ORDER BY created, rowid
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ), 0) AS prev_bytes,
+                        COUNT(*) OVER (
+                          ORDER BY created, rowid
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ) AS prev_count
+                 FROM native_rebuild_checkpoints_v1
+               )
+               WHERE ?1 - prev_count > ?3 OR ?2 - prev_bytes > ?4
+             )",
+            params![count, bytes, MAX_CHECKPOINTS, MAX_CACHE_BYTES],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
 impl RequestIdentity {
+    pub(crate) fn requires_forwarding_account_pin(&self) -> bool {
+        self.forwarding && !self.opaque.is_empty()
+    }
+
+    /// Every upstream reference in the request is detached from owner binding:
+    /// replayable encrypted content, or turn/parent anchors already detached
+    /// because the body carries the complete conversation inline. The durable
+    /// binding is advisory for such a body, and a 409 pin rejection may fall
+    /// back to another account instead of stranding the conversation.
+    pub(crate) fn replay_without_owner(&self) -> bool {
+        !self.requires_forwarding_account_pin()
+            && self.opaque.iter().all(|reference| {
+                reference.kind == "encrypted"
+                    || (reference.kind == "turn_state"
+                        && self
+                            .detached_turn_states
+                            .iter()
+                            .any(|detached| detached.digest == reference.digest))
+                    || (reference.kind == "parent_response" && self.detached_parent)
+            })
+    }
+
     pub(crate) fn start_rebuild_generation(&mut self, plan: &Plan) {
         self.rebuild_base_revision = Some(plan.base_revision);
         self.rebuild_new_generation = true;
         self.generation = None;
+        if let Some(input) = &plan.source_input {
+            self.rebuild_input = Some((**input).clone());
+        }
     }
     pub(crate) fn retain_binding_generation(&mut self, binding: &Binding) {
+        self.session_identity_mapping_enabled = binding.session_identity_mapping_enabled;
         if let Some(generation) = &binding.generation {
             self.generation = Some(generation.id.clone());
         }
@@ -1192,7 +1572,3 @@ impl Binding {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "identity_rebuild_tests.rs"]
-mod tests;

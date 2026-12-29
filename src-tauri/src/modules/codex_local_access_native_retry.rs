@@ -1,3 +1,43 @@
+// A 429 on one account must not extend an unrelated transport or auth cooldown.
+#[derive(Clone, Copy)]
+struct NativeRetryWait {
+    delay: Duration,
+    quota_limited: bool,
+}
+
+impl NativeRetryWait {
+    fn new(quota: Duration, soft: Duration) -> Self {
+        Self { delay: quota.max(soft), quota_limited: !quota.is_zero() && quota >= soft }
+    }
+
+    fn earlier(self, other: Self) -> Self {
+        if (self.delay, !self.quota_limited) <= (other.delay, !other.quota_limited) {
+            self
+        } else {
+            other
+        }
+    }
+
+    fn within(self, configured: Duration, maximum: Duration) -> Option<Duration> {
+        let limit = if self.quota_limited { maximum } else { configured.min(maximum) };
+        (self.delay <= limit).then_some(self.delay)
+    }
+}
+
+#[test]
+fn native_extended_wait_only_follows_quota() {
+    let sec = Duration::from_secs;
+    let max = native_contract::recoverable_route_cooldown_wait_limit(sec(10));
+    let quota = NativeRetryWait::new(sec(90), sec(15));
+    let soft = NativeRetryWait::new(sec(0), sec(30));
+    assert_eq!(quota.within(sec(10), max), Some(sec(90)));
+    assert_eq!(quota.earlier(soft).within(sec(10), max), None);
+    assert_eq!(NativeRetryWait::new(sec(15), sec(30)).within(sec(10), max), None);
+    assert_eq!(NativeRetryWait::new(sec(0), sec(8)).within(sec(10), max), Some(sec(8)));
+    assert_eq!(NativeRetryWait::new(sec(301), sec(0)).within(sec(10), max), None);
+    assert_eq!(quota.within(sec(10), sec(10)), None);
+}
+
 async fn native_retry_cooldown_wait(
     host: &NativeHostBridge,
     caller: &native_contract::Caller,
@@ -32,24 +72,42 @@ async fn native_retry_cooldown_wait(
         }
         plan.account_ids.clone()
     };
-    let accounts = host.load_accounts(ids).await?;
-    let states = host
-        .cooldowns
-        .lock()
-        .map_err(|_| native_error(503, "service_unavailable", "Account state is unavailable"))?;
-    let mut closest = None;
+    let mut accounts = host
+        .load_routing_accounts(ids, caller.id != NATIVE_INTERNAL_CALLER && !plan.provider)
+        .await?;
+    let _ = native_official_preflight_fallbacks(
+        host,
+        caller,
+        &collection,
+        key,
+        &plan,
+        &request,
+        &mut accounts,
+    )
+    .await;
+    let mut candidates = Vec::new();
     for account in accounts {
-        if !native_eligible(&account)
+        if (caller.id != NATIVE_INTERNAL_CALLER && service_account_paused(&collection, &account.id))
+            || !native_eligible(&account)
             || !native_auxiliary_eligible(&account, request.auxiliary.as_deref())
-            || request
-                .preferred_account_id
-                .as_ref()
-                .is_some_and(|id| id != &account.id)
-            || (plan.oauth_only && account.is_api_key_auth())
+            || request.excluded_account_ids.contains(&account.id)
+            || account.official_registration_id.as_ref().is_some_and(|id| {
+                request.excluded_account_ids.contains(&format!(
+                    "{}{id}",
+                    codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX
+                ))
+            })
+            || request.preferred_account_id.as_ref().is_some_and(|id| {
+                id != &account.id
+                    && account
+                        .official_registration_id
+                        .as_ref()
+                        .is_none_or(|grant| {
+                            id != &format!("{}{grant}", codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+                        })
+            })
+            || (plan.oauth_only && !native_is_oauth_authorization_account(&account))
             || native_xai_base_denied(&collection, key, &plan, &account)
-            || (collection.restrict_free_accounts
-                && account.plan_type.as_deref() == Some("free")
-                && !account.is_api_key_auth())
         {
             continue;
         }
@@ -62,8 +120,7 @@ async fn native_retry_cooldown_wait(
         ) else {
             continue;
         };
-        if !native_model_quota_allows(&collection, &account, &upstream)
-            || native_excluded(&collection.excluded_models, &upstream)
+        if native_excluded(&collection.excluded_models, &upstream)
             || key.is_some_and(|key| native_excluded(&key.excluded_models, &upstream))
             || collection.account_model_rules.iter().any(|rule| {
                 rule.account_id == account.id
@@ -73,17 +130,38 @@ async fn native_retry_cooldown_wait(
         {
             continue;
         }
-        let wait = native_cooldown_wait(
-            &states,
-            &account.id,
-            &upstream,
-            collection.disable_cooling,
-            Instant::now(),
-        )
-        .unwrap_or(Duration::ZERO);
-        closest = Some(closest.map_or(wait, |current: Duration| current.min(wait)));
+        let Some(quota_wait) = native_model_quota_retry_wait(&collection, &account, &upstream)
+        else {
+            continue;
+        };
+        let official = native_is_chatgpt_plan_account(&account)
+            && !account
+                .id
+                .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX);
+        candidates.push((account.id, upstream, quota_wait, official));
     }
-    Ok(closest.filter(|wait| *wait <= max_wait))
+    // Quota reservation checks must run outside the cooldown mutex.
+    let states = host
+        .cooldowns
+        .lock()
+        .map_err(|_| native_error(503, "service_unavailable", "Account state is unavailable"))?;
+    let mut closest = None;
+    for (account_id, upstream, quota_wait, official) in candidates {
+        let (quota, soft) = if official {
+            (None, None)
+        } else {
+            native_cooldown_waits(
+                &states,
+                &account_id,
+                &upstream,
+                collection.disable_cooling,
+                Instant::now(),
+            )
+        };
+        let wait = NativeRetryWait::new(quota.unwrap_or_default().max(quota_wait), soft.unwrap_or_default());
+        closest = Some(closest.map_or(wait, |current: NativeRetryWait| current.earlier(wait)));
+    }
+    Ok(closest.and_then(|wait| wait.within(Duration::from_millis(collection.max_retry_interval_ms), max_wait)))
 }
 
 async fn native_image_retry_cooldown_wait(
@@ -121,30 +199,29 @@ async fn native_image_retry_cooldown_wait(
                 "Target account header is reserved for internal callers",
             ));
         }
-        if collection.image_generation_account_ids.is_empty() {
-            native_scoped_account_ids(collection, key)
-        } else {
-            collection.image_generation_account_ids.clone()
-        }
+        native_scoped_image_account_ids(collection, key, host.profile_dir.is_some())
     };
-    let accounts = host.load_accounts(ids).await?;
+    let accounts = host
+        .load_routing_accounts(
+            ids,
+            false,
+        )
+        .await?;
     let states = host
         .cooldowns
         .lock()
         .map_err(|_| native_error(503, "service_unavailable", "Account state is unavailable"))?;
     let mut closest = None;
     for account in accounts {
-        if account.is_web_session_auth()
+        if (caller.id != NATIVE_INTERNAL_CALLER && service_account_paused(collection, &account.id))
+            || request.excluded_account_ids.contains(&account.id)
+            || account.is_web_session_auth()
             || account.is_agent_identity_auth()
-            || account.requires_reauth
-            || codex_account::account_has_remote_api_auth_rejection(&account)
+            || !codex_account::api_account_auth_allows_routing(&account)
             || request
                 .preferred_account_id
                 .as_ref()
                 .is_some_and(|id| id != &account.id)
-            || (collection.restrict_free_accounts
-                && is_free_plan_type(account.plan_type.as_deref())
-                && !account.is_api_key_auth())
             || !native_quota_allows(collection, &account)
             || !native_image_source_allowed(collection, &account, &model)
             || !native_image_model_allowed(collection, key, &account, &model)
@@ -154,15 +231,15 @@ async fn native_image_retry_cooldown_wait(
         let Some(upstream) = native_image_source_model(collection, &account, &model) else {
             continue;
         };
-        let wait = native_cooldown_wait(
+        let (quota, soft) = native_cooldown_waits(
             &states,
             &account.id,
             &upstream,
             collection.disable_cooling,
             Instant::now(),
-        )
-        .unwrap_or(Duration::ZERO);
-        closest = Some(closest.map_or(wait, |current: Duration| current.min(wait)));
+        );
+        let wait = NativeRetryWait::new(quota.unwrap_or_default(), soft.unwrap_or_default());
+        closest = Some(closest.map_or(wait, |current: NativeRetryWait| current.earlier(wait)));
     }
-    Ok(closest.filter(|wait| *wait <= max_wait))
+    Ok(closest.and_then(|wait| wait.within(Duration::from_millis(collection.max_retry_interval_ms), max_wait)))
 }

@@ -69,8 +69,10 @@ pub struct CodebuddyAccount {
     pub last_used: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodebuddyAccountSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_identity: Option<crate::modules::query_identity::QueryIdentity>,
     pub id: String,
     pub email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,8 +85,14 @@ pub struct CodebuddyAccountSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodebuddyAccountIndex {
+    #[serde(default)]
+    pub identity_revision: u64,
+    #[serde(default)]
+    pub identity_maintenance_version: u32,
     pub version: String,
     pub accounts: Vec<CodebuddyAccountSummary>,
+    #[serde(skip)]
+    pub(crate) storage_revision: crate::modules::provider_account_index::Revision,
 }
 
 impl CodebuddyAccountIndex {
@@ -92,6 +100,7 @@ impl CodebuddyAccountIndex {
         Self {
             version: "1.0".to_string(),
             accounts: Vec::new(),
+            identity_revision: 0, identity_maintenance_version: 0, storage_revision: Default::default(),
         }
     }
 }
@@ -150,6 +159,9 @@ pub struct CodebuddyOAuthCompletePayload {
 impl CodebuddyAccount {
     pub fn summary(&self) -> CodebuddyAccountSummary {
         CodebuddyAccountSummary {
+            query_identity: Some(crate::modules::provider_identity::identity(
+                "codebuddy", self.uid.as_deref(), &self.email, self.enterprise_id.as_deref(),
+            )),
             id: self.id.clone(),
             email: self.email.clone(),
             tags: self.tags.clone(),

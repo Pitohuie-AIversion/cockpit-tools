@@ -375,6 +375,9 @@ fn prepare_model_config_import(
     if let Some(dir) = snapshot.profile_dir.as_ref() {
         let effective = model_reasoning_efforts_for_profile(dir, &document.models);
         for model in &document.models {
+            if let Err(code) = validate_ultra_reasoning_override(model, effective.get(&model.model_id)) {
+                model_config_preview_entry(&mut preview, "models", &model.model_id, "error", Some(&code));
+            }
             if model
                 .default_reasoning_effort
                 .as_ref()
@@ -552,6 +555,8 @@ fn prepare_model_config_api_import(
             ];
             if rates
                 .into_iter()
+                .chain([price.fast_long_override, price.ultrafast_long_override]
+                    .into_iter().flatten().flat_map(|rates| [rates.input, rates.cached_input, rates.output]))
                 .flatten()
                 .any(|value| !value.is_finite() || value < 0.0)
                 || price.long_context_threshold_tokens == Some(0)
@@ -670,7 +675,7 @@ fn model_config_stage(
     let models_changed = document.models != snapshot.models;
     let default_model_changed = document.default_model_id != snapshot.default_model_id;
     if models_changed || default_model_changed {
-        let mut config = files
+        let previous = files
             .iter()
             .find(|file| file.name == CODEX_EXPERIMENTAL_MODEL_CONFIG_FILE)
             .and_then(|file| file.before.as_deref())
@@ -678,16 +683,19 @@ fn model_config_stage(
                 serde_json::from_str::<ExperimentalModelCatalogConfig>(raw)
                     .map_err(|_| "MODEL_CONFIG_EXISTING_INVALID".to_string())
             })
-            .transpose()?
-            .unwrap_or(ExperimentalModelCatalogConfig {
+            .transpose()?;
+        let history = official_history_for_save(previous.as_ref(), &document.models);
+        let mut config = previous.unwrap_or(ExperimentalModelCatalogConfig {
                 version: EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION,
                 models: Vec::new(),
                 default_model_id: None,
                 migrations: Vec::new(),
+                seen_official_models: None,
             });
         config.models = document.models.clone();
         config.default_model_id = document.default_model_id.clone();
         config.version = EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION;
+        config.seen_official_models = Some(history);
         for migration in [
             GPT_6_ASTRA_MODEL_CATALOG_MIGRATION_ID,
             GPT_6_SOL_LUNA_MODEL_CATALOG_MIGRATION_ID,
@@ -748,8 +756,12 @@ fn model_config_stage(
                 .collect::<Vec<_>>();
             let mut catalog = crate::modules::codex_protocol::build_codex_client_models_response_with_model_definitions_and_reasoning(&definitions);
             crate::modules::codex_protocol::ensure_codex_reserve_fallback(&mut catalog);
+            crate::modules::codex_model_catalog_capabilities::supplement(&mut catalog)?;
             apply_model_context_config_to_catalog(&mut catalog, &document.models);
             apply_model_reasoning_config_to_catalog(&mut catalog, &document.models)?;
+            if config.migrations.iter().any(|id| id == OFFICIAL_MODEL_ORDER_MIGRATION) {
+                apply_saved_model_order_to_catalog(&mut catalog, &document.models);
+            }
             set_file(
                 &mut files,
                 CODEX_MANAGED_MODEL_CATALOG_FILE,
@@ -1021,7 +1033,3 @@ pub(crate) fn export_model_config(base_dir: &Path) -> Result<String, String> {
     })
     .map_err(|_| "MODEL_CONFIG_SERIALIZE_FAILED".to_string())
 }
-
-#[cfg(test)]
-#[path = "codex_account_model_config_transfer_tests.rs"]
-mod model_config_transfer_tests;

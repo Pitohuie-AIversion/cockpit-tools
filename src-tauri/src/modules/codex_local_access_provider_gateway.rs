@@ -1,13 +1,26 @@
 // Codex Local Access：Provider gateway model slots, overrides and sidecar management。
 // 通过 include! 保持原 modules::codex_local_access 作用域和私有调用关系。
-fn provider_gateway_api_key_id(account_id: &str) -> String {
+pub(crate) fn provider_gateway_api_key_id(account_id: &str) -> String {
     format!("provider_gateway_{}", account_id)
+}
+
+fn provider_gateway_allows_unlisted_model(
+    key: &CodexLocalAccessApiKey,
+    gateway: &CodexLocalAccessProviderGateway,
+) -> bool {
+    key.allowed_models.is_empty()
+        && key.inherit_account_pool != Some(true)
+        && key.account_pool_id.is_none()
+        && matches!(key.account_ids.as_slice(), [id] if key.id == provider_gateway_api_key_id(id))
+        && matches!(gateway.wire_api.as_deref(), Some("responses" | "chat_completions"))
+        && !gateway.api_key.trim().is_empty()
+        && !crate::modules::codex_remote_service::is_known(&gateway.base_url, &gateway.api_key)
 }
 
 const MIXED_MODEL_ROUTING_RUNTIME_ID: &str = "mixed_model_routing";
 
 fn mixed_model_routing_api_key_id() -> String {
-    "mixed_model_routing".to_string()
+    native_contract::MIXED_MODEL_ROUTING_CALLER_ID.to_string()
 }
 
 fn provider_gateway_runtime_key(profile_dir: &Path, account_id: &str) -> String {
@@ -112,6 +125,15 @@ fn provider_gateway_profile_port(profile_dir: &Path, account_id: &str) -> Result
         .expect("new provider gateway state must have a port"))
 }
 
+// Windows may reserve a previously persisted port after an OS/VM restart.
+// WSAEACCES is an unavailable port, not evidence that the port can be reused.
+fn provider_gateway_port_probe_allows_reuse(probe: Result<bool, std::io::Error>) -> bool {
+    match probe {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
+        other => other.unwrap_or(true),
+    }
+}
+
 /// 持久端口是否已被本进程之外的进程占用。
 ///
 /// 端口不可绑定、且本进程没有在该端口上托管 sidecar 时，说明它已被其它实例的网关或
@@ -127,7 +149,10 @@ async fn provider_gateway_profile_port_occupied_by_others(
     let Some(port) = state.port.filter(|port| *port > 0) else {
         return false;
     };
-    if is_local_access_port_bindable(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST, port).unwrap_or(true) {
+    if provider_gateway_port_probe_allows_reuse(is_local_access_port_bindable(
+        CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST,
+        port,
+    )) {
         return false;
     }
 
@@ -150,7 +175,7 @@ async fn release_occupied_provider_gateway_profile_port(profile_dir: &Path, runt
         return;
     }
     logger::log_codex_api_warn(&format!(
-        "[CodexLocalAccess][provider-gateway] 持久端口已被其它进程占用，放弃该端口并重新分配: profile={}, runtime_id={}",
+        "[CodexLocalAccess][provider-gateway] 持久端口不可绑定（被占用或被系统拒绝），放弃该端口并重新分配: profile={}, runtime_id={}",
         profile_dir.display(),
         runtime_id
     ));
@@ -383,7 +408,8 @@ pub fn restore_mixed_model_gateway_profile(profile_dir: &Path) -> Result<bool, S
     if let Some(index) = backup_index {
         let backup = backups.profiles[index].clone();
         if config_is_mixed {
-            let restored = restore_config_toml_from_takeover_backup(
+            let restored = restore_profile_config_toml_from_takeover_backup(
+                profile_dir,
                 current_config.as_deref(),
                 backup.config_toml.as_deref(),
             )?;
@@ -473,8 +499,8 @@ fn mixed_route_upstream_models(
 /// 该清单只在实例运行时临时写入 profile 的模型目录，与用户是否开启「模型管理」无关，
 /// 因此不会持久改变用户的模型目录设置。
 fn mixed_model_catalog_definitions(
-    routing: &CodexInstanceModelRouting,
-) -> Result<Vec<(String, String)>, String> {
+    routing: &CodexLocalAccessModelRouting,
+) -> Vec<(String, String)> {
     let mut definitions: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -512,21 +538,11 @@ fn mixed_model_catalog_definitions(
         }
     }
 
-    for route in routing.routes.iter().filter(|route| route.enabled) {
-        let namespace = route.namespace.trim();
-        if namespace.is_empty() {
-            continue;
-        }
-        let Some(account) = codex_account::load_account(route.provider_account_id.trim()) else {
-            continue;
-        };
-        let provider_gateway = provider_gateway_for_account(&account)?;
-        let upstream_models = mixed_route_upstream_models(
-            &provider_gateway.upstream_models,
-            route.selected_models.as_deref(),
-            route.extra_models.as_deref(),
-        );
-        for upstream in upstream_models {
+    // Use the same selected models as the running gateway. A second account
+    // discovery here could race a refresh or reintroduce a deselected model.
+    for route in &routing.routes {
+        let namespace = &route.namespace;
+        for upstream in &route.provider_gateway.upstream_models {
             let upstream = upstream.trim();
             if upstream.is_empty() {
                 continue;
@@ -538,10 +554,13 @@ fn mixed_model_catalog_definitions(
         }
     }
 
-    Ok(definitions)
+    definitions
 }
 
 fn provider_gateway_models_for_account(account: &CodexAccount) -> Vec<String> {
+    if let Some(catalog)=remote_catalog_for_account(account) {
+        return catalog["models"].as_array().into_iter().flatten().filter_map(|m|m["slug"].as_str().map(str::to_owned)).collect();
+    }
     let account_catalog = normalize_provider_gateway_models(
         account
             .api_model_catalog
@@ -552,18 +571,22 @@ fn provider_gateway_models_for_account(account: &CodexAccount) -> Vec<String> {
     if !account_catalog.is_empty() {
         return account_catalog;
     }
+    if let Some(remote) = crate::modules::codex_remote_service::for_account(account) {
+        return normalize_provider_gateway_models(remote.models.iter()
+            .filter(|model| !remote.image_models.contains(model)).map(String::as_str).collect());
+    }
     let provider_id = account
         .api_provider_id
         .as_deref()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let base_url = account
+    let official_endpoint = account
         .api_base_url
         .as_deref()
         .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+        .trim();
+    let base_url = official_endpoint.to_ascii_lowercase();
     // 官方 DeepSeek 兜底模型只按地址判定：供应商预设是「身份」，第三方中转地址不算官方。
     if codex_account::is_deepseek_account(account) {
         return normalize_provider_gateway_models(vec!["deepseek-flash", "deepseek-v4-pro"]);
@@ -578,7 +601,16 @@ fn provider_gateway_models_for_account(account: &CodexAccount) -> Vec<String> {
     {
         return normalize_provider_gateway_models(vec!["glm-5.1"]);
     }
-    Vec::new()
+    static DEFAULT_MODELS: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    DEFAULT_MODELS
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../../../src/utils/codexProviderDefaultModels.json"))
+                .expect("valid provider default model catalogs")
+        })
+        .get(official_endpoint.trim_end_matches('/'))
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn provider_gateway_default_model_for_account(account: &CodexAccount) -> String {
@@ -604,6 +636,12 @@ fn preferred_provider_gateway_slot<'a>(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if let Some(startup) = startup {
+        let startup = if is_official_deepseek_account(account) {
+            legacy_deepseek_model_id(startup, slots.iter().map(|slot| slot.upstream_model.as_str()))
+                .unwrap_or(startup)
+        } else {
+            startup
+        };
         if let Some(slot) = slots.iter().find(|slot| {
             slot.upstream_model.eq_ignore_ascii_case(startup)
                 || slot.client_model.eq_ignore_ascii_case(startup)
@@ -634,74 +672,54 @@ pub(crate) fn is_codex_provider_shell_model_id(model: &str) -> bool {
     is_provider_model_shell_slug(model)
 }
 
-const DEEPSEEK_OFFICIAL_SHELL_SLOTS: &[(&str, &str)] = &[
+const LEGACY_DEEPSEEK_MODEL_IDS: &[(&str, &str)] = &[
     ("deepseek-flash", "gpt-5.6-luna"),
-    // 旧模型名保留同一套壳位，已存在的账号不需要迁移。
+    // 旧 Flash 目录也使用过同一个 ID。
     ("deepseek-v4-flash", "gpt-5.6-luna"),
     ("deepseek-v4-pro", "gpt-5.6-sol"),
     ("deepseek-v4-flash-vision-exp", "gpt-5.6-terra"),
 ];
 
-/// DeepSeek 目录壳位映射（客户端可见名 → 上游模型）。
-///
-/// 同一个壳位只保留表内第一个上游模型，与 `allocate_official_deepseek_shell_slots` 一致。
-pub(crate) fn deepseek_official_shell_client_mappings() -> Vec<(String, String)> {
-    let mut used_shells = HashSet::new();
-    DEEPSEEK_OFFICIAL_SHELL_SLOTS
+pub(crate) fn is_legacy_deepseek_model_id(model: &str) -> bool {
+    LEGACY_DEEPSEEK_MODEL_IDS
         .iter()
-        .filter(|(_, shell)| used_shells.insert(shell.to_ascii_lowercase()))
-        .map(|(upstream, shell)| ((*shell).to_string(), (*upstream).to_string()))
-        .collect()
+        .any(|(_, legacy)| legacy.eq_ignore_ascii_case(model.trim()))
 }
 
-fn allocate_official_deepseek_shell_slots(
-    models: &[String],
-) -> Option<Vec<ProviderGatewayModelSlot>> {
-    let upstream_models =
-        normalize_provider_gateway_models(models.iter().map(String::as_str).collect());
-    if upstream_models.is_empty() {
-        return None;
-    }
-    if !upstream_models.iter().all(|model| {
-        DEEPSEEK_OFFICIAL_SHELL_SLOTS
-            .iter()
-            .any(|(upstream, _)| upstream.eq_ignore_ascii_case(model))
-    }) {
-        return None;
-    }
-    Some({
-        let mut used_shells = HashSet::new();
-        DEEPSEEK_OFFICIAL_SHELL_SLOTS
-            .iter()
-            .filter(|(upstream, _)| {
-                upstream_models
-                    .iter()
-                    .any(|model| model.eq_ignore_ascii_case(upstream))
-            })
-            .filter_map(|(upstream, shell)| {
-                // 新名与旧名指向同一个上游模型时只占一个壳位。
-                if !used_shells.insert(shell.to_ascii_lowercase()) {
-                    return None;
-                }
-                Some(ProviderGatewayModelSlot {
-                    client_model: (*shell).to_string(),
-                    upstream_model: (*upstream).to_string(),
-                })
-            })
-            .collect()
+/// Resolve an old ID only within a known DeepSeek catalog.
+pub(crate) fn legacy_deepseek_model_id<'a>(
+    model: &str,
+    available: impl Iterator<Item = &'a str> + Clone,
+) -> Option<&'a str> {
+    LEGACY_DEEPSEEK_MODEL_IDS.iter().find_map(|(upstream, legacy)| {
+        if !legacy.eq_ignore_ascii_case(model.trim()) {
+            return None;
+        }
+        available
+            .clone()
+            .find(|candidate| candidate.eq_ignore_ascii_case(upstream))
     })
+}
+
+pub(crate) fn legacy_deepseek_model_aliases(
+    models: &[String],
+) -> std::collections::BTreeMap<&'static str, &str> {
+    LEGACY_DEEPSEEK_MODEL_IDS
+        .iter()
+        .filter_map(|(_, legacy)| {
+            legacy_deepseek_model_id(legacy, models.iter().map(String::as_str))
+                .map(|upstream| (*legacy, upstream))
+        })
+        .collect()
 }
 
 /// Allocate client-visible model shells for upstream provider models.
 ///
-/// 1. Official DeepSeek Responses models use a fixed shell whitelist.
+/// 1. DeepSeek models keep their upstream IDs, including in mixed catalogs.
 /// 2. Upstream IDs that already match an official shell keep identity.
-/// 3. Remaining models claim free shells in pool order.
+/// 3. Keep the existing pool positions of other models in mixed catalogs.
 /// 4. If the shell pool is exhausted, keep the upstream ID so nothing is dropped.
 pub(crate) fn allocate_provider_model_slots(models: &[String]) -> Vec<ProviderGatewayModelSlot> {
-    if let Some(slots) = allocate_official_deepseek_shell_slots(models) {
-        return slots;
-    }
     let upstream_models =
         normalize_provider_gateway_models(models.iter().map(String::as_str).collect());
     let mut used_shells = HashSet::new();
@@ -729,19 +747,16 @@ pub(crate) fn allocate_provider_model_slots(models: &[String]) -> Vec<ProviderGa
     let mut free_shells = free_shells.into_iter();
 
     for upstream_model in deferred {
-        if let Some(shell) = free_shells.next() {
-            used_shells.insert(shell.to_ascii_lowercase());
-            slots.push(ProviderGatewayModelSlot {
-                client_model: shell.to_string(),
-                upstream_model,
-            });
+        let shell = free_shells.next();
+        let client_model = if codex_protocol::is_deepseek_model(&upstream_model) {
+            upstream_model.clone()
         } else {
-            // Keep listing the model even without a free official shell.
-            slots.push(ProviderGatewayModelSlot {
-                client_model: upstream_model.clone(),
-                upstream_model,
-            });
-        }
+            shell.unwrap_or(&upstream_model).to_string()
+        };
+        slots.push(ProviderGatewayModelSlot {
+            client_model,
+            upstream_model,
+        });
     }
 
     slots
@@ -751,14 +766,26 @@ fn provider_gateway_model_slots(models: &[String]) -> Vec<ProviderGatewayModelSl
     allocate_provider_model_slots(models)
 }
 
-/// 账号的客户端可见模型槽位：直连上游 / CDP 注入用上游真实 ID，其余按官方壳位分配。
+/// 直连上游和 CDP 注入使用真实模型 ID，其余账号按目录映射。
 pub(crate) fn provider_model_slots_for_account(
     account: &CodexAccount,
     models: &[String],
 ) -> Vec<ProviderGatewayModelSlot> {
-    if !codex_account::account_uses_raw_provider_model_ids(account) {
+    if account_requires_responses_compatibility_gateway(account)
+        && !account.api_sync_model_catalog_to_codex
+        && !crate::modules::codex_remote_service::is_known_account(account)
+    {
+        return Vec::new();
+    }
+    if !is_official_deepseek_account(account)
+        && !codex_account::account_uses_raw_provider_model_ids(account)
+    {
         return allocate_provider_model_slots(models);
     }
+    raw_provider_model_slots(models)
+}
+
+pub(crate) fn raw_provider_model_slots(models: &[String]) -> Vec<ProviderGatewayModelSlot> {
     normalize_provider_gateway_models(models.iter().map(String::as_str).collect())
         .into_iter()
         .map(|model| ProviderGatewayModelSlot {
@@ -812,6 +839,17 @@ pub(crate) fn build_provider_model_catalog_json(
             let Some(object) = model.as_object_mut() else {
                 continue;
             };
+            if !slug.eq_ignore_ascii_case(&slot.upstream_model) {
+                codex_protocol::apply_routed_gpt_instructions(object, &slot.upstream_model);
+            }
+            // The shell identifies the route. Only a known upstream can supply
+            // reasoning levels and their matching default for the picker.
+            if let Some(template) = codex_protocol::known_codex_model_template(&slot.upstream_model)
+            {
+                for field in ["supported_reasoning_levels", "default_reasoning_level"] {
+                    object.insert(field.to_string(), template[field].clone());
+                }
+            }
             object.insert(
                 "display_name".to_string(),
                 Value::String(slot.upstream_model.clone()),
@@ -827,13 +865,14 @@ pub(crate) fn build_provider_model_catalog_json(
         }
     }
 
-    let catalog = json!({
+    let mut catalog = json!({
         "models": client_models
             .get("models")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
     });
+    codex_protocol::project_public_responses_catalog(&mut catalog);
     serde_json::to_string_pretty(&catalog).map_err(|e| format!("生成 Codex 模型目录失败: {}", e))
 }
 
@@ -867,7 +906,7 @@ fn lookup_explicit_catalog_context_window(
 }
 
 fn is_official_deepseek_catalog_model(model: &str) -> bool {
-    DEEPSEEK_OFFICIAL_SHELL_SLOTS
+    LEGACY_DEEPSEEK_MODEL_IDS
         .iter()
         .any(|(upstream, _)| upstream.eq_ignore_ascii_case(model.trim()))
 }
@@ -884,20 +923,62 @@ fn should_keep_official_catalog_window(slot: &ProviderGatewayModelSlot) -> bool 
         && is_provider_model_shell_slug(&slot.client_model)
 }
 
+// Match the full ID in the active catalog, never a guessed template or a suffix.
+fn official_catalog_model<'a>(catalog: &'a Value, upstream: &str) -> Option<&'a Value> {
+    catalog["models"].as_array()?.iter().find(|entry| {
+        entry["slug"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(upstream.trim()))
+    })
+}
+
+// Shell allocation controls the client ID, not the upstream's context budget.
+fn apply_provider_upstream_context(model: &mut Value, upstream: &str) -> bool {
+    let catalog = crate::modules::codex_model_catalog::snapshot();
+    let Some(template) = official_catalog_model(&catalog, upstream) else {
+        return false;
+    };
+    // An unmapped entry already carries its own metadata, possibly supplied
+    // by a remote Cockpit service with a key-specific context limit.
+    if model["slug"]
+        .as_str()
+        .is_some_and(|id| id.eq_ignore_ascii_case(upstream.trim()))
+        && model["context_window"].as_i64().is_some_and(|n| n > 0)
+    {
+        return true;
+    }
+    let Some(fields) = model.as_object_mut() else {
+        return false;
+    };
+    for field in [
+        "context_window",
+        "max_context_window",
+        "auto_compact_token_limit",
+    ] {
+        fields.insert(field.into(), template[field].clone());
+    }
+    if let Some(percent) = template.get("effective_context_window_percent") {
+        fields.insert("effective_context_window_percent".into(), percent.clone());
+    } else {
+        fields.remove("effective_context_window_percent");
+    }
+    codex_protocol::ensure_model_auto_compact_limit(fields);
+    true
+}
+
 pub(crate) fn decorate_catalog_context_windows(
     catalog_json: &str,
     slots: &[ProviderGatewayModelSlot],
     explicit: &HashMap<String, i64>,
     default_window: Option<i64>,
+    account: Option<&CodexAccount>,
 ) -> Result<String, String> {
     let mut catalog: Value =
         serde_json::from_str(catalog_json).map_err(|e| format!("解析模型目录失败: {}", e))?;
     let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
         return Ok(catalog_json.to_string());
     };
-    let fallback = default_window
-        .filter(|value| *value > 0)
-        .unwrap_or(FALLBACK_CATALOG_CONTEXT_WINDOW);
+    let default_window = default_window.filter(|value| *value > 0);
     for model in models.iter_mut() {
         let slug = model
             .get("slug")
@@ -911,12 +992,20 @@ pub(crate) fn decorate_catalog_context_windows(
         let slot = slots
             .iter()
             .find(|slot| slot.client_model.eq_ignore_ascii_case(&slug));
+        if let Some(account) = account {
+            let upstream = slot.map_or(slug.as_str(), |slot| slot.upstream_model.as_str());
+            apply_catalog_audio_input(model, codex_account::provider_audio_input(account, upstream));
+        }
         let window = if let Some(slot) = slot {
             lookup_explicit_catalog_context_window(slot, explicit).or_else(|| {
                 if should_keep_official_catalog_window(slot) {
                     None
+                } else if let Some(window) = default_window {
+                    Some(window)
+                } else if apply_provider_upstream_context(model, &slot.upstream_model) {
+                    None
                 } else {
-                    Some(fallback)
+                    Some(FALLBACK_CATALOG_CONTEXT_WINDOW)
                 }
             })
         } else {
@@ -957,6 +1046,7 @@ pub(crate) fn decorate_account_catalog_context_windows(
         slots,
         &account.api_model_context_windows,
         default_window,
+        Some(account),
     )
 }
 
@@ -1005,7 +1095,9 @@ pub(crate) fn build_official_template_mapped_catalog_json(
     let mut missing = Vec::new();
     for slot in slots {
         let key = slot.upstream_model.trim().to_ascii_lowercase();
-        if let Some(template) = templates.get(&key) {
+        if let Some(template) = templates.get(&key).or_else(|| {
+            codex_protocol::routed_gpt_id(&key).and_then(|upstream| templates.get(upstream))
+        }) {
             let mut entry = template.clone();
             if let Some(object) = entry.as_object_mut() {
                 object.insert("slug".to_string(), Value::String(slot.client_model.clone()));
@@ -1056,15 +1148,16 @@ pub(crate) fn build_official_template_mapped_catalog_json(
         }
     }
 
-    serde_json::to_string_pretty(&json!({ "models": models }))
+    let mut catalog = json!({ "models": models });
+    codex_protocol::project_public_responses_catalog(&mut catalog);
+    serde_json::to_string_pretty(&catalog)
         .map_err(|error| format!("生成 Codex 模型目录失败: {}", error))
 }
 
 fn apply_provider_gateway_model_slots(
     collection: &mut CodexLocalAccessCollection,
-    models: &[String],
+    slots: Vec<ProviderGatewayModelSlot>,
 ) {
-    let slots = provider_gateway_model_slots(models);
     let client_models: HashSet<String> = slots
         .iter()
         .map(|slot| slot.client_model.to_ascii_lowercase())
@@ -1074,7 +1167,11 @@ fn apply_provider_gateway_model_slots(
         .map(|slot| slot.upstream_model.to_ascii_lowercase())
         .collect();
     collection.model_aliases.retain(|alias| {
-        !client_models.contains(&alias.alias.to_ascii_lowercase())
+        let requested = alias.alias.to_ascii_lowercase();
+        // The provider may accept its original model IDs alongside catalog shells.
+        // An inherited alias must not redirect either spelling of a declared model.
+        !client_models.contains(&requested)
+            && !upstream_models.contains(&requested)
             && !upstream_models.contains(&alias.source_model.to_ascii_lowercase())
     });
     collection
@@ -1090,70 +1187,7 @@ fn apply_provider_gateway_model_slots(
     collection.suppress_oauth_model_alias = true;
 }
 
-fn provider_gateway_wire_api_for_account(account: &CodexAccount) -> String {
-    if account.auth_mode != CodexAuthMode::Apikey {
-        return "responses".to_string();
-    }
-    if let Some(wire_api) = account
-        .api_wire_api
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| *value == "responses" || *value == "chat_completions")
-    {
-        return wire_api.to_string();
-    }
-    let base_url = account
-        .api_base_url
-        .as_deref()
-        .unwrap_or(DEFAULT_OPENAI_RESPONSES_BASE_URL)
-        .trim()
-        .to_ascii_lowercase();
-    if base_url.contains("/chat/completions") {
-        return "chat_completions".to_string();
-    }
-    let host = Url::parse(&base_url)
-        .ok()
-        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
-        .unwrap_or_default();
-    let chat_hosts = [
-        "api.deepseek.com",
-        "api.moonshot.cn",
-        "api.siliconflow.cn",
-        "api.siliconflow.com",
-        "open.bigmodel.cn",
-        "api.z.ai",
-        "volces.com",
-        "bytepluses.com",
-        "qianfan.baidubce.com",
-        "dashscope.aliyuncs.com",
-        "api.stepfun.com",
-        "api.stepfun.ai",
-        "modelscope.cn",
-        "api.longcat.chat",
-        "api.minimax.io",
-        "api.mini-max.chat",
-        "api.minimaxi.com",
-        "api.tbox.cn",
-        "api.mimo.dev",
-        "api.xiaomimimo.com",
-        "token-plan-cn.xiaomimimo.com",
-        "api.novita.ai",
-        "integrate.api.nvidia.com",
-        "runapi.co",
-        "www.relaxycode.com",
-        "cp.compshare.cn",
-        "api.lemondata.cc",
-        "e-flowcode.cc",
-        "cc-api.pipellm.ai",
-        "openrouter.ai",
-        "api.therouter.ai",
-    ];
-    if chat_hosts.iter().any(|pattern| host.contains(pattern)) {
-        "chat_completions".to_string()
-    } else {
-        "responses".to_string()
-    }
-}
+pub(crate) use crate::modules::codex_client_policy::provider_gateway_wire_api_for_account;
 
 /// 官方 DeepSeek 账号判定与账号模块保持一致：只看地址（第三方中转不算官方）。
 fn is_official_deepseek_account(account: &CodexAccount) -> bool {
@@ -1208,17 +1242,46 @@ fn account_uses_synced_model_shell_gateway(account: &CodexAccount) -> bool {
 
 fn is_chat_completions_api_key_account(account: &CodexAccount) -> bool {
     account.is_api_key_auth()
-        && provider_gateway_wire_api_for_account(account) == "chat_completions"
+        && matches!(provider_gateway_wire_api_for_account(account).as_str(), "chat_completions" | "anthropic")
+}
+
+fn account_requires_responses_compatibility_gateway(account: &CodexAccount) -> bool {
+    account.is_api_key_auth()
+        && account.api_provider_mode == CodexApiProviderMode::Custom
+        && !is_local_access_runtime_account_id(&account.id)
+        && !codex_account::account_uses_provider_direct_access(account)
+        && !codex_account::account_uses_cdp_model_injection(account)
+        && provider_gateway_wire_api_for_account(account) == "responses"
+        && !account.api_supports_websockets
+        && provider_gateway_bound_oauth_account_id_for_account(account).is_some()
+        && account
+            .api_base_url
+            .as_deref()
+            .and_then(|url| Url::parse(url.trim()).ok())
+            .is_some_and(|url| url.host_str().is_some_and(|host| host != "api.openai.com"))
 }
 
 pub fn account_requires_provider_gateway(account: &CodexAccount) -> bool {
+    if codex_account::acp_source(account).is_some() { return true; }
+    if codex_account::account_uses_provider_direct_access(account) {
+        return false;
+    }
+    if account.is_api_key_auth() && account.api_instance_access_mode.as_deref() == Some("gateway") {
+        return true;
+    }
+    if account.is_api_key_auth() && crate::modules::codex_remote_service::for_account(account)
+        .is_some_and(|remote| remote.capabilities.images) {
+        return true;
+    }
     if codex_account::is_grok_upstream_provider(account) {
         return true;
     }
     if is_chat_completions_api_key_account(account) {
         return true;
     }
-    if account_uses_synced_model_shell_gateway(account) {
+    if account_requires_responses_compatibility_gateway(account)
+        || account_uses_synced_model_shell_gateway(account)
+    {
         return true;
     }
     // 生图转发需要本地网关拦截 gpt-image 请求；账号选了生图账号池时强制启用网关。
@@ -1251,6 +1314,10 @@ fn is_provider_gateway_eligible_account(account: &CodexAccount) -> bool {
         // Grok 供应商账号没有上游 API Key：凭据由绑定的 Grok 平台账号在 sidecar 里提供。
         return true;
     }
+    if codex_account::is_zcode_upstream_provider(account) {
+        return true;
+    }
+    if codex_account::acp_source(account).is_some() { return true; }
     account.is_api_key_auth()
         && account
             .openai_api_key
@@ -1263,7 +1330,8 @@ fn collection_uses_provider_gateway_account(
     account_id: &str,
 ) -> bool {
     collection.api_keys.iter().any(|item| {
-        (item.provider_gateway.is_some()
+        (item.workbuddy_delegate.is_some() && item.id == provider_gateway_api_key_id(account_id))
+            || (item.provider_gateway.is_some()
             && item
                 .account_ids
                 .iter()
@@ -1285,162 +1353,76 @@ fn native_provider_for_provider_account(account: &CodexAccount) -> Option<String
     if codex_account::is_grok_upstream_provider(account) {
         return Some("xai".to_string());
     }
+    if codex_account::is_zcode_upstream_provider(account) {
+        return Some(codex_account::ZCODE_NATIVE_PROVIDER.to_string());
+    }
     None
 }
 
-/// 供应商记录里的识图能力（`codex_model_providers.json`）。
-///
-/// v1.3.49 之前识图开关挂在供应商上，之后收敛为逐模型能力；升级后的账号记录
-/// 可能还没有同步到逐模型表，网关配置因此把支持图片的模型当成 text-only 并丢图。
-/// 这里以供应商记录作为兜底数据源，避免 Provider Gateway 静默删除 `input_image`。
-#[derive(Debug, Clone, Default)]
-struct CodexModelProviderVisionRecord {
-    supports_vision: bool,
-    /// key 为小写模型 ID。
-    model_capabilities: HashMap<String, bool>,
-}
-
-struct CodexModelProviderVisionEntry {
-    id: String,
-    /// 规范化后的 Base URL（去掉末尾斜杠并转小写）。
-    base_url: Option<String>,
-    record: CodexModelProviderVisionRecord,
-}
-
-const CODEX_MODEL_PROVIDERS_FILE: &str = "codex_model_providers.json";
-
-fn normalize_provider_vision_base_url(value: &str) -> Option<String> {
-    let trimmed = value.trim().trim_end_matches('/').to_ascii_lowercase();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-fn load_codex_model_provider_vision_entries() -> Vec<CodexModelProviderVisionEntry> {
-    let Ok(path) = account::get_data_dir().map(|dir| dir.join(CODEX_MODEL_PROVIDERS_FILE)) else {
-        return Vec::new();
-    };
-    let Ok(content) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(items) = value.as_array() else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_string();
-            let base_url = item
-                .get("baseUrl")
-                .and_then(Value::as_str)
-                .and_then(normalize_provider_vision_base_url);
-            if id.is_empty() && base_url.is_none() {
-                return None;
-            }
-            let supports_vision = item
-                .get("supportsVision")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut model_capabilities = HashMap::new();
-            if let Some(map) = item.get("modelCapabilities").and_then(Value::as_object) {
-                for (model, capability) in map {
-                    let key = model.trim().to_ascii_lowercase();
-                    if key.is_empty() {
-                        continue;
-                    }
-                    if let Some(flag) = capability.get("supportsVision").and_then(Value::as_bool) {
-                        model_capabilities.insert(key, flag);
-                    }
-                }
-            }
-            Some(CodexModelProviderVisionEntry {
-                id,
-                base_url,
-                record: CodexModelProviderVisionRecord {
-                    supports_vision,
-                    model_capabilities,
-                },
-            })
-        })
-        .collect()
-}
-
-fn codex_model_provider_vision_record_for_account<'a>(
-    account: &CodexAccount,
-    entries: &'a [CodexModelProviderVisionEntry],
-) -> Option<&'a CodexModelProviderVisionRecord> {
-    let provider_id = account
-        .api_provider_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let account_base_url = account
-        .api_base_url
-        .as_deref()
-        .and_then(normalize_provider_vision_base_url);
-    entries
-        .iter()
-        .find(|entry| {
-            let id_matches = provider_id.is_some_and(|value| value == entry.id);
-            let base_url_matches = account_base_url
-                .as_deref()
-                .zip(entry.base_url.as_deref())
-                .is_some_and(|(account_url, provider_url)| account_url == provider_url);
-            id_matches || base_url_matches
-        })
-        .map(|entry| &entry.record)
-}
-
-/// 用供应商记录的识图能力补齐逐模型表。
-///
-/// 优先级：供应商逐模型显式值 → 账号逐模型显式值 → 供应商级开关 → 账号级开关。
-/// 返回网关级 `supportsVision`（作为未被逐模型表覆盖时的兜底）。
-fn merge_provider_vision_capabilities(
-    model_capabilities: &mut HashMap<String, CodexLocalAccessProviderGatewayModelCapability>,
-    account: &CodexAccount,
-    provider: Option<&CodexModelProviderVisionRecord>,
-    models: &[String],
-) -> bool {
-    let provider_flag = provider.is_some_and(|record| record.supports_vision);
-    let gateway_supports_vision = provider_flag || account.api_supports_vision;
-    for model in models {
-        let key = model.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            continue;
-        }
-        let provider_value =
-            provider.and_then(|record| record.model_capabilities.get(&key).copied());
-        let account_value = model_capabilities
-            .get(&key)
-            .map(|capability| capability.supports_vision);
-        let effective = provider_value.or(account_value).unwrap_or_else(|| {
-            gateway_supports_vision || codex_account::model_defaults_to_vision_input(model)
-        });
-        model_capabilities.insert(
-            key,
-            CodexLocalAccessProviderGatewayModelCapability {
-                supports_vision: effective,
-            },
-        );
-    }
-    gateway_supports_vision
-}
+include!("codex_local_access_provider_vision.rs");
 
 fn provider_gateway_for_account(
     account: &CodexAccount,
 ) -> Result<CodexLocalAccessProviderGateway, String> {
+    if codex_account::acp_source(account).is_some() {
+        return Err("ACP_LAUNCH_MODEL_CHANGED".into());
+    }
+    if let Some(catalog)=remote_catalog_for_account(account) {
+        let models=catalog["models"].as_array().cloned().unwrap_or_default();
+        let upstream_models=models.iter().filter_map(|m|m["slug"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+        let model_capabilities=models.iter().filter_map(|m|Some((m["slug"].as_str()?.to_lowercase(),
+            CodexLocalAccessProviderGatewayModelCapability{supports_vision:m["input_modalities"].as_array()
+                .is_some_and(|values|values.iter().any(|v|v=="image"))}))).collect::<HashMap<_,_>>();
+        return Ok(CodexLocalAccessProviderGateway{
+            auth_scheme:Some("bearer".into()),base_url:account.api_base_url.clone().ok_or("供应商账号缺少服务地址")?,
+            api_key:account.openai_api_key.clone().ok_or("供应商账号缺少上游 API Key")?,
+            upstream_model:upstream_models.first().cloned().unwrap_or_default(),upstream_models,
+            wire_api:Some("responses".into()),supports_vision:model_capabilities.values().any(|c|c.supports_vision),
+            model_capabilities,vision_routing_model:None,
+        });
+    }
+    if codex_account::is_zcode_upstream_provider(account) {
+        let source = codex_account::zcode_upstream_account(account)
+            .ok_or_else(|| "ZCode 账号还不存在或已删除".to_string())?;
+        let is_oauth = source.auth_mode == crate::models::zcode::ZcodeAuthMode::Oauth;
+        if is_oauth {
+            crate::modules::zcode_account::oauth_inference_session(&source)?;
+        } else if source.api_key.as_deref().is_none_or(|key| key.trim().is_empty()) {
+            return Err("ZCode 供应商账号缺少可用凭据，请先在 ZCode 页面重新登录".to_string());
+        }
+        let upstream_models = provider_gateway_models_for_account(account);
+        if upstream_models.is_empty() {
+            return Err("ZCode 账号还没有可用模型，请先在「模型与能力」中添加".to_string());
+        }
+        let model_capabilities = upstream_models
+            .iter()
+            .filter_map(|model| {
+                let supports_vision = account.api_model_vision_support.get(model).copied()?;
+                Some((
+                    model.trim().to_lowercase(),
+                    CodexLocalAccessProviderGatewayModelCapability { supports_vision },
+                ))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        return Ok(CodexLocalAccessProviderGateway {
+            auth_scheme: Some(if is_oauth { "bearer" } else { "x-api-key" }.to_string()),
+            base_url: if is_oauth {
+                crate::modules::zcode_account::ZCODE_PLAN_API_BASE_URL.to_string()
+            } else if source.provider.eq_ignore_ascii_case("bigmodel") {
+                crate::modules::zcode_account::BIGMODEL_API_BASE_URL.to_string()
+            } else {
+                crate::modules::zcode_account::ZAI_API_BASE_URL.to_string()
+            },
+            api_key: String::new(),
+            upstream_model: upstream_models.first().cloned().unwrap_or_default(),
+            upstream_models,
+            wire_api: Some("anthropic".to_string()),
+            supports_vision: account.api_supports_vision,
+            model_capabilities,
+            vision_routing_model: None,
+        });
+    }
     if codex_account::is_grok_upstream_provider(account) {
-        // Grok 供应商账号走实例内的 xai 原生账号：这里只提供基址与模型目录，
         // 真正的上游凭据由 sidecar 的 xai auth 文件（绑定的 Grok 平台账号）提供。
         let upstream_models = provider_gateway_models_for_account(account);
         if upstream_models.is_empty() {
@@ -1462,6 +1444,7 @@ fn provider_gateway_for_account(
             })
             .collect::<std::collections::HashMap<_, _>>();
         return Ok(CodexLocalAccessProviderGateway {
+        auth_scheme: account.api_auth_scheme.clone(),
             base_url: codex_account::GROK_CLI_CHAT_PROXY_BASE_URL.to_string(),
             api_key: String::new(),
             upstream_model: upstream_models.first().cloned().unwrap_or_default(),
@@ -1525,11 +1508,23 @@ fn provider_gateway_for_account(
     let provider_vision_entries = load_codex_model_provider_vision_entries();
     let provider_vision =
         codex_model_provider_vision_record_for_account(account, &provider_vision_entries);
+    // Only explicit entries or known vision support belong in the snapshot.
+    // Default false on the account/gateway is also used when no flag was set.
+    let known_vision_models = upstream_models
+        .iter()
+        .filter(|model| {
+            let key = model.trim().to_ascii_lowercase();
+            model_capabilities.contains_key(&key)
+                || provider_vision.is_some_and(|record| record.model_capabilities.contains_key(&key))
+                || codex_account::model_defaults_to_vision_input(model)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     let gateway_supports_vision = merge_provider_vision_capabilities(
         &mut model_capabilities,
         account,
         provider_vision,
-        &upstream_models,
+        &known_vision_models,
     );
     // Provider catalogs expose shell aliases to Codex while requests are
     // rewritten to the upstream model. Keep the capability on both names so
@@ -1545,6 +1540,7 @@ fn provider_gateway_for_account(
         }
     }
     Ok(CodexLocalAccessProviderGateway {
+        auth_scheme: account.api_auth_scheme.clone(),
         base_url: base_url.to_string(),
         api_key: api_key.to_string(),
         upstream_model: upstream_models.first().cloned().unwrap_or_default(),
@@ -1565,11 +1561,8 @@ fn apply_provider_gateway_template_settings(
     collection: &mut CodexLocalAccessCollection,
     template: &CodexLocalAccessCollection,
 ) {
-    collection.gateway_mode = if template.gateway_mode == CodexLocalAccessGatewayMode::Native {
-        CodexLocalAccessGatewayMode::Native
-    } else {
-        CodexLocalAccessGatewayMode::Sidecar
-    };
+    collection.multi_agent = template.multi_agent.clone();
+    collection.gateway_mode = CodexLocalAccessGatewayMode::Native;
     collection.client_base_url_host = template.client_base_url_host;
     collection.image_generation_mode = template.image_generation_mode;
     collection.image_generation_model = template.image_generation_model.clone();
@@ -1586,19 +1579,26 @@ fn apply_provider_gateway_template_settings(
     collection.model_pricings = template.model_pricings.clone();
     collection.excluded_models = template.excluded_models.clone();
     collection.session_affinity = template.session_affinity;
+    collection.session_identity_mapping_enabled = template.session_identity_mapping_enabled;
     collection.session_affinity_ttl_ms = template.session_affinity_ttl_ms;
     collection.session_affinity_default_enabled_migrated =
         template.session_affinity_default_enabled_migrated;
     collection.max_retry_credentials = template.max_retry_credentials;
     collection.max_retry_interval_ms = template.max_retry_interval_ms;
     collection.max_account_concurrency = template.max_account_concurrency;
+    // Dormant shared-pool preferences do not configure independent profiles.
+    let shared_members: HashSet<_> = template.account_ids.iter().collect();
+    collection.account_concurrency_limits = collection.account_ids.iter()
+        .filter(|id| shared_members.contains(*id))
+        .filter_map(|id| template.account_concurrency_limits.get(id).map(|limit| (id.clone(), *limit)))
+        .collect();
+    normalize_account_concurrency_limits(collection);
     collection.account_concurrency_default_migrated = template.account_concurrency_default_migrated;
     collection.account_concurrency_wait_ms = template.account_concurrency_wait_ms;
     collection.timeouts = template.timeouts.clone();
     collection.active_timeout_preset_id = template.active_timeout_preset_id.clone();
     collection.timeout_presets = template.timeout_presets.clone();
     collection.disable_cooling = template.disable_cooling;
-    collection.restrict_free_accounts = template.restrict_free_accounts;
     collection.debug_logs = template.debug_logs;
     collection.request_payload_logging = template.request_payload_logging;
 }
@@ -1761,10 +1761,17 @@ pub fn validate_mixed_model_routing_config(
     if enabled_count == 0 {
         return Err("混合模型路由至少需要一个已启用的 API 路由".to_string());
     }
+    let mut catalog = routing.catalog.clone();
+    if let Some(edits) = &mut catalog {
+        edits.models = codex_account::normalize_experimental_model_definitions(std::mem::take(
+            &mut edits.models,
+        ))?;
+    }
     Ok(CodexInstanceModelRouting {
         enabled: true,
         version: 1,
         routes: normalized_routes,
+        catalog,
     })
 }
 
@@ -1783,9 +1790,7 @@ fn build_mixed_model_gateway_collection_for_profile(
     collection.port = provider_gateway_profile_port(profile_dir, MIXED_MODEL_ROUTING_RUNTIME_ID)?;
     collection.access_scope = CodexLocalAccessScope::Localhost;
     collection.client_base_url_host = CodexLocalAccessClientBaseUrlHost::default();
-    if collection.gateway_mode != CodexLocalAccessGatewayMode::Native {
-        collection.gateway_mode = CodexLocalAccessGatewayMode::Sidecar;
-    }
+    collection.gateway_mode = CodexLocalAccessGatewayMode::Native;
     collection.responses_websockets_enabled = false;
     collection.account_ids = vec![oauth_account.id.clone()];
     collection.custom_routing_rules.clear();
@@ -1816,6 +1821,10 @@ fn build_mixed_model_gateway_collection_for_profile(
     let now = now_ms();
     collection.api_key = key.clone();
     collection.api_keys.push(CodexLocalAccessApiKey {
+        workbuddy_delegate: None,
+        acp_desktop_catalog: None,
+        switch_notice_mode: Default::default(),
+        max_reasoning_effort: None,
         id: mixed_model_routing_api_key_id(),
         label: "Mixed Model Routing".to_string(),
         key: key.clone(),
@@ -1826,6 +1835,7 @@ fn build_mixed_model_gateway_collection_for_profile(
             routes,
         }),
         inherit_account_pool: Some(false),
+        account_pool_id: None,
         account_ids: vec![oauth_account.id.clone()],
         priority_account_ids: Vec::new(),
         preferred_account_id: Some(oauth_account.id.clone()),
@@ -1834,6 +1844,8 @@ fn build_mixed_model_gateway_collection_for_profile(
         excluded_models: Vec::new(),
         token_limit: None,
         token_used: 0,
+        budget: Default::default(),
+        budget_usage: Default::default(),
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -1859,13 +1871,19 @@ fn build_provider_gateway_collection_for_profile(
     (
         CodexLocalAccessCollection,
         String,
-        CodexLocalAccessProviderGateway,
+        Option<CodexLocalAccessProviderGateway>,
     ),
     String,
 > {
     let mut collection = new_empty_local_access_collection()?;
-    if let Some(template) = load_collection_from_disk()? {
-        apply_provider_gateway_template_settings(&mut collection, &template);
+    // A plain ACP conversation has its own catalog, source and client proxy.
+    // Only a selected image service needs the shared image model settings.
+    if codex_account::acp_source(account).is_none()
+        || !account.api_image_generation_account_ids.is_empty()
+    {
+        if let Some(template) = load_collection_from_disk()? {
+            apply_provider_gateway_template_settings(&mut collection, &template);
+        }
     }
 
     collection.enabled = true;
@@ -1874,8 +1892,21 @@ fn build_provider_gateway_collection_for_profile(
     collection.port = provider_gateway_profile_port(profile_dir, &account.id)?;
     collection.access_scope = CodexLocalAccessScope::Localhost;
     collection.client_base_url_host = CodexLocalAccessClientBaseUrlHost::default();
-    if collection.gateway_mode != CodexLocalAccessGatewayMode::Native {
-        collection.gateway_mode = CodexLocalAccessGatewayMode::Sidecar;
+    collection.gateway_mode = CodexLocalAccessGatewayMode::Native;
+    // The remote Cockpit service owns upstream identity mapping. Mapping twice
+    // loses the client's thread identity before A can record its Key view.
+    let is_remote_service = crate::modules::codex_remote_service::is_known_account(account);
+    if is_remote_service {
+        collection.session_identity_mapping_enabled = false;
+    }
+    if is_remote_service
+        || (account_requires_responses_compatibility_gateway(account)
+            && !is_official_deepseek_account(account)
+            && !account_uses_synced_model_shell_gateway(account))
+    {
+        // A previously direct provider does not inherit API Service model rules.
+        collection.model_aliases.clear();
+        collection.excluded_models.clear();
     }
     collection.image_generation_mode = provider_gateway_image_generation_mode_for_account(
         account,
@@ -1926,8 +1957,16 @@ fn build_provider_gateway_collection_for_profile(
         return Err("该供应商账号不符合本地网关使用条件".to_string());
     }
 
+    if codex_account::acp_source(account).is_some() {
+        let key = provider_gateway_profile_api_key(profile_dir, &account.id)?;
+        configure_acp_listener(&mut collection, account, &key)?;
+        return Ok((collection, key, None));
+    }
     let provider_gateway = provider_gateway_for_account(account)?;
-    apply_provider_gateway_model_slots(&mut collection, &provider_gateway.upstream_models);
+    if !is_remote_service {
+        let slots = provider_model_slots_for_account(account, &provider_gateway.upstream_models);
+        apply_provider_gateway_model_slots(&mut collection, slots);
+    }
     let key = provider_gateway_profile_api_key(profile_dir, &account.id)?;
     let now = now_ms();
     collection.api_key = key.clone();
@@ -1935,6 +1974,10 @@ fn build_provider_gateway_collection_for_profile(
     // 参与调度，因此这里不写 Provider Gateway（那是直连上游 Base URL 的路径）。
     let uses_grok_upstream = codex_account::is_grok_upstream_provider(account);
     collection.api_keys.push(CodexLocalAccessApiKey {
+        workbuddy_delegate: None,
+        acp_desktop_catalog: None,
+        switch_notice_mode: Default::default(),
+        max_reasoning_effort: None,
         id: provider_gateway_api_key_id(&account.id),
         label: format!("Provider Gateway: {}", account.email),
         key: key.clone(),
@@ -1945,6 +1988,7 @@ fn build_provider_gateway_collection_for_profile(
         },
         model_routing: None,
         inherit_account_pool: Some(false),
+        account_pool_id: None,
         account_ids: vec![account.id.clone()],
         priority_account_ids: Vec::new(),
         preferred_account_id: None,
@@ -1953,6 +1997,8 @@ fn build_provider_gateway_collection_for_profile(
         excluded_models: Vec::new(),
         token_limit: None,
         token_used: 0,
+        budget: Default::default(),
+        budget_usage: Default::default(),
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -1969,7 +2015,17 @@ fn build_provider_gateway_collection_for_profile(
     if changed {
         collection.updated_at = now_ms();
     }
-    Ok((collection, key, provider_gateway))
+    if account.api_image_generation_account_ids.is_empty() {
+        if let Some(remote) = crate::modules::codex_remote_service::for_account(account).filter(|remote| remote.capabilities.images) {
+            if let Some(model) = remote.image_models.first() {
+                collection.image_generation_model = model.clone();
+                collection.image_generation_account_ids = vec![account.id.clone()];
+                collection.image_generation_account_models.insert(account.id.clone(), model.clone());
+                collection.image_generation_account_policies.insert(account.id.clone(), CodexLocalAccessImageGenerationPolicy::Enabled);
+            }
+        }
+    }
+    Ok((collection, key, Some(provider_gateway)))
 }
 
 fn build_bound_oauth_local_gateway_collection_for_profile(
@@ -1986,9 +2042,7 @@ fn build_bound_oauth_local_gateway_collection_for_profile(
     collection.port = provider_gateway_profile_port(profile_dir, &account.id)?;
     collection.access_scope = CodexLocalAccessScope::Localhost;
     collection.client_base_url_host = CodexLocalAccessClientBaseUrlHost::default();
-    if collection.gateway_mode != CodexLocalAccessGatewayMode::Native {
-        collection.gateway_mode = CodexLocalAccessGatewayMode::Sidecar;
-    }
+    collection.gateway_mode = CodexLocalAccessGatewayMode::Native;
     collection.image_generation_mode = provider_gateway_image_generation_mode_for_account(
         account,
         collection.image_generation_mode,
@@ -2008,12 +2062,17 @@ fn build_bound_oauth_local_gateway_collection_for_profile(
     let now = now_ms();
     collection.api_key = key.clone();
     collection.api_keys.push(CodexLocalAccessApiKey {
+        workbuddy_delegate: None,
+        acp_desktop_catalog: None,
+        switch_notice_mode: Default::default(),
+        max_reasoning_effort: None,
         id: provider_gateway_api_key_id(&account.id),
         label: format!("Bound OAuth Local Gateway: {}", account.email),
         key: key.clone(),
         provider_gateway: None,
         model_routing: None,
         inherit_account_pool: Some(false),
+        account_pool_id: None,
         account_ids: vec![account.id.clone()],
         priority_account_ids: Vec::new(),
         preferred_account_id: None,
@@ -2022,6 +2081,8 @@ fn build_bound_oauth_local_gateway_collection_for_profile(
         excluded_models: Vec::new(),
         token_limit: None,
         token_used: 0,
+        budget: Default::default(),
+        budget_usage: Default::default(),
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -2045,6 +2106,7 @@ pub struct CodexModelProviderGatewayChatTestRequest {
     pub api_key_name: Option<String>,
     pub api_key: String,
     pub wire_api: String,
+    pub auth_scheme: Option<String>,
     pub model_catalog: Vec<String>,
     pub model_id: String,
     pub prompt: String,
@@ -2053,6 +2115,7 @@ pub struct CodexModelProviderGatewayChatTestRequest {
 #[derive(Debug, Clone)]
 pub struct CodexModelProviderGatewayChatTestResult {
     pub duration_ms: u64,
+    pub first_text_ms: Option<u64>,
     pub reply: String,
 }
 
@@ -2107,6 +2170,7 @@ fn build_model_provider_gateway_test_account(
         models,
     );
     account.api_wire_api = Some(request.wire_api.trim().to_string());
+    account.api_auth_scheme = request.auth_scheme.clone();
     account.account_name = Some(format!(
         "Model Provider Test: {}",
         if provider_name.is_empty() {
@@ -2150,7 +2214,7 @@ fn provider_gateway_test_api_key_label(
 fn model_provider_test_uses_provider_gateway(
     request: &CodexModelProviderGatewayChatTestRequest,
 ) -> bool {
-    request.wire_api.trim() == "chat_completions"
+    matches!(request.wire_api.trim(), "chat_completions" | "anthropic")
 }
 
 fn model_provider_direct_test_client_model() -> String {
@@ -2173,9 +2237,7 @@ fn build_model_provider_gateway_test_collection(
     collection.port = allocate_random_local_port(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST)?;
     collection.access_scope = CodexLocalAccessScope::Localhost;
     collection.client_base_url_host = CodexLocalAccessClientBaseUrlHost::default();
-    if collection.gateway_mode != CodexLocalAccessGatewayMode::Native {
-        collection.gateway_mode = CodexLocalAccessGatewayMode::Sidecar;
-    }
+    collection.gateway_mode = CodexLocalAccessGatewayMode::Native;
     collection.image_generation_mode = CodexLocalAccessImageGenerationMode::Enabled;
     collection.account_ids.clear();
     collection.custom_routing_rules.clear();
@@ -2185,7 +2247,7 @@ fn build_model_provider_gateway_test_collection(
     collection.excluded_models.clear();
     collection.bound_oauth_account_id = None;
     collection.api_key = generate_local_api_key();
-    if provider_gateway.is_none() {
+    if provider_gateway.is_none() && !client_model_id.eq_ignore_ascii_case(request.model_id.trim()) {
         collection.model_aliases.push(CodexLocalAccessModelAlias {
             source_model: request.model_id.trim().to_string(),
             alias: client_model_id.trim().to_string(),
@@ -2193,12 +2255,17 @@ fn build_model_provider_gateway_test_collection(
         });
     }
     collection.api_keys.push(CodexLocalAccessApiKey {
+        workbuddy_delegate: None,
+        acp_desktop_catalog: None,
+        switch_notice_mode: Default::default(),
+        max_reasoning_effort: None,
         id: provider_gateway_test_api_key_id(request),
         label: provider_gateway_test_api_key_label(request),
         key: collection.api_key.clone(),
         provider_gateway,
         model_routing: None,
         inherit_account_pool: Some(false),
+        account_pool_id: None,
         account_ids: vec![account.id.clone()],
         priority_account_ids: Vec::new(),
         preferred_account_id: None,
@@ -2207,6 +2274,8 @@ fn build_model_provider_gateway_test_collection(
         excluded_models: Vec::new(),
         token_limit: None,
         token_used: 0,
+        budget: Default::default(),
+        budget_usage: Default::default(),
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -2364,7 +2433,10 @@ pub async fn run_model_provider_gateway_chat_test(
     let account_id = model_provider_gateway_test_account_id(&request);
     let account = build_model_provider_gateway_test_account(&request, account_id, models);
     let uses_provider_gateway = model_provider_test_uses_provider_gateway(&request);
-    let client_model_id = if uses_provider_gateway {
+    let client_model_id = if uses_provider_gateway
+        || is_official_deepseek_account(&account)
+        || codex_protocol::is_deepseek_model(model_id)
+    {
         model_id.to_string()
     } else {
         model_provider_direct_test_client_model()
@@ -2380,205 +2452,7 @@ pub async fn run_model_provider_gateway_chat_test(
         provider_gateway,
         &client_model_id,
     )?;
-    if collection.gateway_mode == CodexLocalAccessGatewayMode::Native {
-        return native_run_model_provider_chat_test(request, collection, account, client_model_id)
-            .await;
-    }
-    let sidecar_dir = provider_gateway_sidecars_dir()?
-        .join(format!("model-provider-test-{}", uuid::Uuid::new_v4()));
-    let mut account_overrides = HashMap::new();
-    account_overrides.insert(account.id.clone(), account);
-    let launch_config = match prepare_sidecar_launch_config_in_dir(
-        &collection,
-        sidecar_dir.clone(),
-        HashMap::new(),
-        None,
-        account_overrides,
-    )
-    .await
-    {
-        Ok(launch_config) => launch_config,
-        Err(error) => {
-            if sidecar_dir.exists() {
-                let _ = std::fs::remove_dir_all(&sidecar_dir);
-            }
-            return Err(error);
-        }
-    };
-
-    if is_model_provider_chat_test_cancelled(&run_id) {
-        if sidecar_dir.exists() {
-            let _ = std::fs::remove_dir_all(&sidecar_dir);
-        }
-        return Err(MODEL_PROVIDER_CHAT_TEST_CANCELLED_ERROR.to_string());
-    }
-
-    let (child, task, bind_host) =
-        match spawn_provider_gateway_sidecar(&collection, &launch_config, false).await {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                if sidecar_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&sidecar_dir);
-                }
-                return Err(error);
-            }
-        };
-    if is_model_provider_chat_test_cancelled(&run_id) {
-        stop_temporary_provider_gateway_sidecar(
-            child,
-            task,
-            bind_host,
-            collection.port,
-            sidecar_dir,
-        )
-        .await;
-        return Err(MODEL_PROVIDER_CHAT_TEST_CANCELLED_ERROR.to_string());
-    }
-    let client_request_id = format!(
-        "{}:{}:{}:{}",
-        request.run_id.trim(),
-        request.provider_id.trim(),
-        request.api_key_id.as_deref().unwrap_or_default().trim(),
-        model_id
-    );
-    let (url, body) = if uses_provider_gateway {
-        (
-            format!("http://{}:{}/v1/responses", bind_host, collection.port),
-            json!({
-                "model": client_model_id.as_str(),
-                "input": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": request.prompt.as_str()
-                            }
-                        ]
-                    }
-                ],
-                "instructions": "",
-                "store": false,
-                "stream": false,
-                "max_output_tokens": 256,
-                "metadata": {
-                    "agtools_source": "codex_model_provider_batch_test",
-                    "agtools_test_run_id": request.run_id.as_str(),
-                    "agtools_provider_id": request.provider_id.as_str(),
-                    "agtools_provider_name": request.provider_name.as_str(),
-                    "agtools_provider_api_key_id": request.api_key_id.as_deref(),
-                    "agtools_provider_api_key_name": request.api_key_name.as_deref(),
-                    "agtools_wire_api": request.wire_api.as_str(),
-                    "agtools_test_model": model_id,
-                    "agtools_client_model": client_model_id.as_str(),
-                    "agtools_client_request_id": client_request_id,
-                }
-            }),
-        )
-    } else {
-        (
-            format!(
-                "http://{}:{}/v1/chat/completions",
-                bind_host, collection.port
-            ),
-            json!({
-                "model": client_model_id.as_str(),
-                "stream": false,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": request.prompt.as_str()
-                    }
-                ],
-                "max_tokens": 256
-            }),
-        )
-    };
-
-    let result = tokio::select! {
-        result = async {
-            let client =
-                build_localhost_http_client(Duration::from_secs(90), "模型供应商临时网关测试")?;
-            let started = Instant::now();
-            let mut builder = client
-                .post(&url)
-                .bearer_auth(collection.api_key.trim())
-                .header(ACCEPT, "application/json")
-                .header(CONTENT_TYPE, "application/json");
-            builder =
-                add_model_provider_test_header(builder, "x-client-request-id", &client_request_id);
-            builder = add_model_provider_test_header(builder, "x-agtools-test-run-id", &request.run_id);
-            builder =
-                add_model_provider_test_header(builder, "x-agtools-provider-id", &request.provider_id);
-            builder = add_model_provider_test_header(builder, "x-agtools-wire-api", &request.wire_api);
-            builder = add_model_provider_test_header_b64(
-                builder,
-                "x-agtools-provider-name-b64",
-                &request.provider_name,
-            );
-            builder = add_model_provider_test_header_b64(
-                builder,
-                "x-agtools-provider-base-url-b64",
-                &request.base_url,
-            );
-            if let Some(api_key_id) = request.api_key_id.as_deref() {
-                builder = add_model_provider_test_header(
-                    builder,
-                    "x-agtools-provider-api-key-id",
-                    api_key_id,
-                );
-            }
-            if let Some(api_key_name) = request.api_key_name.as_deref() {
-                builder = add_model_provider_test_header_b64(
-                    builder,
-                    "x-agtools-provider-api-key-name-b64",
-                    api_key_name,
-                );
-            }
-            builder = add_model_provider_test_header(builder, "x-agtools-test-model", model_id);
-            builder =
-                add_model_provider_test_header(builder, "x-agtools-client-model", &client_model_id);
-            let response = builder
-                .json(&body)
-                .send()
-                .await
-                .map_err(|error| format!("本地网关对话请求失败: {}", error))?;
-            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            let status = response.status();
-            let text = response
-                .text()
-                .await
-                .map_err(|error| format!("读取本地网关对话响应失败: {}", error))?;
-            if !status.is_success() {
-                return Err(format!(
-                    "本地网关对话失败({}): {}",
-                    status.as_u16(),
-                    extract_provider_gateway_test_error_message(&text)
-                ));
-            }
-            let reply = if uses_provider_gateway {
-                let parsed = serde_json::from_str::<Value>(&text)
-                    .map_err(|error| format!("解析本地网关对话响应失败: {}", error))?;
-                extract_provider_gateway_test_output_text(&parsed)
-            } else {
-                extract_chat_completion_output(&text).or_else(|| {
-                    serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|parsed| extract_provider_gateway_test_output_text(&parsed))
-                })
-            }
-            .ok_or_else(|| "本地网关对话未返回可读回复".to_string())?;
-            Ok(CodexModelProviderGatewayChatTestResult { duration_ms, reply })
-        } => result,
-        _ = wait_for_model_provider_chat_test_cancellation(&run_id) => {
-            Err(MODEL_PROVIDER_CHAT_TEST_CANCELLED_ERROR.to_string())
-        }
-    };
-
-    stop_temporary_provider_gateway_sidecar(child, task, bind_host, collection.port, sidecar_dir)
-        .await;
-    result
+    native_run_model_provider_chat_test(request, collection, account, client_model_id).await
 }
 
 fn write_local_access_profile_model_override(
@@ -2599,6 +2473,9 @@ fn write_local_access_profile_model_override(
 fn official_catalog_json_for_provider_gateway(
     account: &CodexAccount,
 ) -> Result<Option<String>, String> {
+    if let Some(catalog)=remote_catalog_for_account(account) {
+        return serde_json::to_string(&catalog).map(Some).map_err(|e|e.to_string());
+    }
     if is_official_deepseek_account(account)
         && provider_gateway_wire_api_for_account(account) == "responses"
     {
@@ -2623,31 +2500,107 @@ fn write_provider_gateway_model_catalog_with_templates(
     official_catalog_json: Option<&str>,
     account: Option<&CodexAccount>,
 ) -> Result<(), String> {
-    let raw = if let Some(official_catalog_json) = official_catalog_json {
-        build_official_template_mapped_catalog_json(slots, official_catalog_json)?
-    } else {
-        build_provider_model_catalog_json(slots)?
-    };
     let config_path = profile_config_path(profile_dir);
-    let default_window = read_file_model_context_window(&config_path);
-    let content = if let Some(account) = account {
-        decorate_account_catalog_context_windows(&raw, slots, account, default_window)?
-    } else {
-        decorate_catalog_context_windows(&raw, slots, &HashMap::new(), default_window)?
-    };
+    let content =
+        render_provider_gateway_model_catalog(profile_dir, slots, official_catalog_json, account)?;
     let content = codex_account::decorate_managed_model_catalog_for_profile(profile_dir, &content)?;
-    write_string_atomic(
-        &profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE),
-        &content,
-    )
-    .map_err(|e| format!("写入 Codex 模型目录失败: {}", e))?;
-    codex_account::cleanup_legacy_managed_model_catalogs(profile_dir);
+    let catalog_path = profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE);
+    write_string_atomic(&catalog_path, &content)
+        .map_err(|e| format!("写入 Codex 模型目录失败: {}", e))?;
+    // A fresh slot mapping must not be rebuilt from its shell slug on startup.
+    if let Err(error) =
+        crate::modules::codex_managed_model_catalog_version::write_managed_catalog_meta(
+            &catalog_path,
+        )
+    {
+        logger::log_codex_api_warn(&format!(
+            "[Codex模型目录] 写入供应商模型目录版本戳失败: {error}"
+        ));
+    }
     invalidate_codex_model_cache(profile_dir)?;
 
     let mut doc = crate::modules::codex_config_format::load_codex_config_doc(&config_path)?;
     doc["model_catalog_json"] = value(CODEX_PROVIDER_MODEL_CATALOG_FILE);
     let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
-    crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
+    crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)?;
+    codex_account::cleanup_legacy_managed_model_catalogs(profile_dir);
+    Ok(())
+}
+
+fn render_provider_gateway_model_catalog(
+    profile_dir: &Path,
+    slots: &[ProviderGatewayModelSlot],
+    official_catalog_json: Option<&str>,
+    account: Option<&CodexAccount>,
+) -> Result<String, String> {
+    let remote_catalog = account.and_then(remote_catalog_for_account);
+    let raw = if let Some(catalog) = remote_catalog {
+        serde_json::to_string(&catalog).map_err(|error| error.to_string())?
+    } else if let Some(official_catalog_json) = official_catalog_json {
+        build_official_template_mapped_catalog_json(slots, official_catalog_json)?
+    } else {
+        build_provider_model_catalog_json(slots)?
+    };
+    let default_window = read_file_model_context_window(&profile_config_path(profile_dir));
+    let Some(account) = account else {
+        return decorate_catalog_context_windows(&raw, slots, &HashMap::new(), default_window, None);
+    };
+    let catalog = decorate_account_catalog_context_windows(&raw, slots, account, default_window)?;
+    if !account.is_api_key_auth() || native_is_chatgpt_plan_account(account)
+        || codex_account::is_grok_upstream_provider(account)
+        || crate::modules::codex_remote_service::is_known_account(account)
+    {
+        return Ok(catalog);
+    }
+    crate::modules::codex_provider_tool_search::warm(account);
+    let mut catalog: Value =
+        serde_json::from_str(&catalog).map_err(|error| format!("解析模型目录失败: {error}"))?;
+    for model in catalog["models"].as_array_mut().into_iter().flatten() {
+        let Some(slug) = model["slug"].as_str() else { continue };
+        let upstream = slots.iter().find(|slot| slot.client_model.eq_ignore_ascii_case(slug))
+            .map_or(slug, |slot| slot.upstream_model.as_str());
+        let declared = (provider_gateway_wire_api_for_account(account) == "responses")
+            .then_some(account.api_responses_tools.as_deref()).flatten();
+        let code_mode = declared == Some("code_mode_only")
+            && codex_protocol::known_codex_model_template(upstream)
+                .is_some_and(|t| t["tool_mode"] == "code_mode_only");
+        if let Some(flag) = matches!(declared, Some("search" | "code_mode_only")).then_some(true)
+            .or_else(|| provider_tool_search(
+            account.api_base_url.as_deref().unwrap_or_default(),
+            account.openai_api_key.as_deref().unwrap_or_default(),
+            account.api_wire_api.as_deref().unwrap_or("responses"), upstream,
+        )) {
+            model["supports_search_tool"] = json!(flag);
+        }
+        if code_mode {
+            model["tool_mode"] = json!("code_mode_only");
+        }
+    }
+    serde_json::to_string_pretty(&catalog).map_err(|error| format!("序列化模型目录失败: {error}"))
+}
+
+pub(crate) fn apply_provider_gateway_catalog_reset_defaults(
+    profile_dir: &Path,
+    account: &CodexAccount,
+    config: &mut crate::models::codex::CodexQuickConfig,
+) -> Result<(), String> {
+    let slots =
+        provider_model_slots_for_account(account, &provider_gateway_models_for_account(account));
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let official = official_catalog_json_for_provider_gateway(account)?;
+    let content =
+        render_provider_gateway_model_catalog(profile_dir, &slots, official.as_deref(), Some(account))?;
+    let catalog = serde_json::from_str(&content).map_err(|error| error.to_string())?;
+    let models = codex_account::catalog_model_definitions(&catalog, false, true);
+    let default_model = preferred_provider_gateway_slot(account, &slots)
+        .and_then(|slot| models.iter().find(|model| model.model_id == slot.client_model))
+        .or_else(|| models.first())
+        .map(|model| model.model_id.clone());
+    config.experimental_model_catalog_reset_models = models;
+    config.experimental_model_catalog_reset_default_model_id = default_model;
+    Ok(())
 }
 
 fn provider_model_backup_path(profile_dir: &Path) -> PathBuf {
@@ -2664,6 +2617,7 @@ fn provider_model_backup_path(profile_dir: &Path) -> PathBuf {
 struct ProviderModelOverrideState {
     previous_model: Option<String>,
     managed_models: HashSet<String>,
+    previous_web_search: Option<Option<String>>,
 }
 
 fn read_provider_model_backup(profile_dir: &Path) -> Option<ProviderModelOverrideState> {
@@ -2689,7 +2643,16 @@ fn read_provider_model_backup(profile_dir: &Path) -> Option<ProviderModelOverrid
     Some(ProviderModelOverrideState {
         previous_model,
         managed_models,
+        previous_web_search: parsed
+            .get("previous_web_search")
+            .filter(|mode| mode.is_null() || mode.is_string())
+            .map(|mode| mode.as_str().map(str::to_owned)),
     })
+}
+
+pub(crate) fn profile_declares_provider_gateway_model(profile_dir: &Path, model: &str) -> bool {
+    read_provider_model_backup(profile_dir)
+        .is_some_and(|state| state.managed_models.contains(&model.trim().to_ascii_lowercase()))
 }
 
 fn save_provider_model_backup(
@@ -2738,6 +2701,33 @@ fn backup_current_profile_model_before_provider_gateway(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     save_provider_model_backup(profile_dir, current_model, provider_models)
+}
+
+fn prepare_provider_gateway_web_search(
+    profile_dir: &Path,
+    account: &CodexAccount,
+) -> Result<(), String> {
+    if native_wire_api(account).ok() != Some(native_contract::WireApi::Chat) {
+        return Ok(());
+    }
+    let config_path = profile_config_path(profile_dir);
+    let mut doc = crate::modules::codex_config_format::load_codex_config_doc(&config_path)?;
+    let previous = doc.get("web_search").and_then(|mode| mode.as_str());
+    if previous == Some("disabled") {
+        return Ok(());
+    }
+    // Codex advertises hosted search even for ordinary turns. A Chat-only
+    // instance cannot serve that Responses tool. Capture the original mode
+    // before modifying the profile so leaving this gateway restores it.
+    update_string_atomic(&provider_model_backup_path(profile_dir), |current| {
+        let mut backup: serde_json::Map<String, Value> =
+            serde_json::from_str(current.unwrap_or("{}")).map_err(|error| error.to_string())?;
+        backup.entry("previous_web_search").or_insert_with(|| json!(previous));
+        serde_json::to_string_pretty(&backup).map_err(|error| error.to_string())
+    })?;
+    doc["web_search"] = value("disabled");
+    let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+    crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
 }
 
 pub fn cleanup_provider_gateway_profile_model_overrides(profile_dir: &Path) -> Result<(), String> {
@@ -2800,6 +2790,16 @@ pub fn cleanup_provider_gateway_profile_model_overrides(profile_dir: &Path) -> R
     let mut doc = crate::modules::codex_config_format::load_codex_config_doc(&config_path)?;
     if config_path.exists() {
         let mut changed = false;
+        if let Some(previous) = override_state.previous_web_search {
+            if doc.get("web_search").and_then(|mode| mode.as_str()) == Some("disabled") {
+                if let Some(previous) = previous {
+                    doc["web_search"] = value(previous);
+                } else {
+                    doc.remove("web_search");
+                }
+                changed = true;
+            }
+        }
         let uses_managed_catalog = doc
             .get("model_catalog_json")
             .and_then(|item| item.as_str())
@@ -2845,46 +2845,115 @@ pub fn cleanup_provider_gateway_profile_model_overrides(profile_dir: &Path) -> R
     Ok(())
 }
 
+async fn write_provider_gateway_profile_takeover_with_provider_name(
+    profile_dir: &Path,
+    collection: &CodexLocalAccessCollection,
+    key: &str,
+    preserve_catalog: bool,
+    provider_name: Option<&str>,
+    prepared_oauth: Option<&CodexAccount>,
+) -> Result<(), String> {
+    if preserve_catalog {
+        write_local_access_profile_credentials(
+            profile_dir,
+            collection,
+            Some(key),
+            provider_name,
+            prepared_oauth,
+        )
+        .await?;
+        Ok(())
+    } else {
+        write_local_access_profile_takeover_with_provider_name(
+            profile_dir,
+            collection,
+            Some(key),
+            false,
+            provider_name,
+            prepared_oauth,
+        )
+        .await
+    }
+}
+
 pub async fn activate_provider_gateway_for_dir(
     profile_dir: &Path,
     account_id: &str,
-) -> Result<CodexLocalAccessState, String> {
-    let account_id = account_id.trim();
+) -> Result<(), String> {
+    activate_provider_gateway_for_dir_with_prepared_oauth(profile_dir, account_id, None).await
+}
+
+// Switch and binding transactions hold the OAuth token lock through both profile writes.
+pub(crate) async fn activate_provider_gateway_for_dir_with_prepared_oauth(
+    profile_dir: &Path,
+    account_id: &str,
+    prepared_oauth: Option<&CodexAccount>,
+) -> Result<(), String> {
+    let account_id = account_id.trim().to_owned();
     if account_id.is_empty() {
         return Err("供应商网关账号不能为空".to_string());
     }
 
-    let account = codex_account::load_account(account_id)
-        .ok_or_else(|| format!("供应商网关账号不存在: {}", account_id))?;
-    let (collection, key, provider_gateway) =
-        build_provider_gateway_collection_for_profile(profile_dir, &account)?;
-    let model_slots = provider_gateway_model_slots(&provider_gateway.upstream_models);
-    save_profile_takeover_backup(profile_dir, &key)?;
-    write_local_access_profile_takeover(profile_dir, &collection, Some(&key), false).await?;
-    cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
-    backup_current_profile_model_before_provider_gateway(
-        profile_dir,
-        &model_slots
-            .iter()
-            .map(|slot| slot.client_model.clone())
-            .collect::<Vec<_>>(),
-    )?;
-    if let Some(default_slot) = preferred_provider_gateway_slot(&account, &model_slots) {
-        write_local_access_profile_model_override(profile_dir, &default_slot.client_model)?;
-    }
-    if !model_slots.is_empty() {
-        write_provider_gateway_model_catalog_with_templates(
+    let profile_dir = profile_dir.to_path_buf();
+    let prepared_oauth = prepared_oauth.cloned();
+    let runtime = tokio::runtime::Handle::current();
+    codex_account::spawn_profile_write(move || {
+        let profile_dir = profile_dir.as_path();
+        let account = codex_account::load_account(&account_id)
+            .ok_or_else(|| format!("供应商网关账号不存在: {}", account_id))?;
+        let account = if codex_account::acp_source(&account).is_some() {
+            acp_account_for_profile(profile_dir, &account)
+        } else { account };
+        let (collection, key, provider_gateway) =
+            build_provider_gateway_collection_for_profile(profile_dir, &account)?;
+        let Some(provider_gateway) = provider_gateway else {
+            save_profile_takeover_backup(profile_dir, &key)?;
+            runtime.block_on(write_local_access_profile_credentials(
+                profile_dir, &collection, Some(&key), account.api_provider_name.as_deref(), prepared_oauth.as_ref(),
+            ))?;
+            return write_acp_instance_catalog(profile_dir, &account);
+        };
+        let model_slots = provider_model_slots_for_account(&account, &provider_gateway.upstream_models);
+        save_profile_takeover_backup(profile_dir, &key)?;
+        runtime.block_on(write_provider_gateway_profile_takeover_with_provider_name(
             profile_dir,
-            &model_slots,
-            official_catalog_json_for_provider_gateway(&account)?.as_deref(),
-            Some(&account),
+            &collection,
+            &key,
+            model_slots.is_empty() && account_requires_responses_compatibility_gateway(&account),
+            account.api_provider_name.as_deref(),
+            prepared_oauth.as_ref(),
+        ))?;
+        cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
+        backup_current_profile_model_before_provider_gateway(
+            profile_dir,
+            &model_slots
+                .iter()
+                .map(|slot| slot.client_model.clone())
+                .collect::<Vec<_>>(),
         )?;
-    }
-    codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)?;
-    reapply_deepseek_profile_config_overrides(profile_dir, &account)?;
-    ensure_runtime_loaded_without_start().await?;
-    let runtime = gateway_runtime().lock().await;
-    Ok(build_state_snapshot(&runtime))
+        if let Some(default_slot) = preferred_provider_gateway_slot(&account, &model_slots) {
+            write_local_access_profile_model_override(profile_dir, &default_slot.client_model)?;
+        }
+        if !model_slots.is_empty() {
+            write_provider_gateway_model_catalog_with_templates(
+                profile_dir,
+                &model_slots,
+                official_catalog_json_for_provider_gateway(&account)?.as_deref(),
+                Some(&account),
+            )?;
+        }
+        codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)?;
+        reapply_deepseek_profile_config_overrides(profile_dir, &account)?;
+        prepare_provider_gateway_web_search(profile_dir, &account)?;
+        if !crate::modules::codex_remote_service::is_known_account(&account)
+            && model_slots.iter().any(|slot| codex_protocol::deepseek_model_template(&slot.upstream_model).is_some())
+        {
+            ensure_profile_max_reasoning_effort(profile_dir)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("准备实例供应商网关配置失败: {error}"))?
 }
 
 fn provider_gateway_sidecar_parent_pid(persistent_after_host_exit: bool) -> u32 {
@@ -2893,128 +2962,6 @@ fn provider_gateway_sidecar_parent_pid(persistent_after_host_exit: bool) -> u32 
     } else {
         std::process::id()
     }
-}
-
-async fn spawn_provider_gateway_sidecar(
-    collection: &CodexLocalAccessCollection,
-    launch_config: &SidecarLaunchConfig,
-    persistent_after_host_exit: bool,
-) -> Result<(Child, tokio::task::JoinHandle<()>, String), String> {
-    let bind_host = bind_host_for_collection(collection);
-    let binary = sidecar_binary_path()?;
-    let mut command = TokioCommand::new(&binary);
-    sanitize_sidecar_command_env(&mut command);
-    command
-        .arg("--config")
-        .arg(&launch_config.config_path)
-        .arg("--manifest")
-        .arg(&launch_config.manifest_path)
-        .arg("--quota-reserve-state")
-        .arg(&launch_config.quota_reserve_path)
-        .arg("--quota-pool-state")
-        .arg(&launch_config.quota_pool_path)
-        .arg("--parent-pid")
-        .arg(provider_gateway_sidecar_parent_pid(persistent_after_host_exit).to_string())
-        .current_dir(
-            launch_config
-                .config_path
-                .parent()
-                .unwrap_or_else(|| Path::new(".")),
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("启动 Codex provider gateway sidecar 失败: {}", e))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (ready_sender, mut ready_receiver) = oneshot::channel();
-    let startup_diagnostics = Arc::new(Mutex::new(SidecarStartupDiagnostics::default()));
-    let task_startup_diagnostics = Arc::clone(&startup_diagnostics);
-    let task = tokio::spawn(async move {
-        let stdout_diagnostics = Arc::clone(&task_startup_diagnostics);
-        let stderr_diagnostics = Arc::clone(&task_startup_diagnostics);
-        let stdout_task = stdout.map(|stdout| {
-            tokio::spawn(drain_sidecar_stdout(
-                stdout,
-                ready_sender,
-                stdout_diagnostics,
-            ))
-        });
-        let stderr_task =
-            stderr.map(|stderr| tokio::spawn(drain_sidecar_stderr(stderr, stderr_diagnostics)));
-        if let Some(task) = stdout_task {
-            let _ = task.await;
-        }
-        if let Some(task) = stderr_task {
-            let _ = task.await;
-        }
-    });
-
-    let ready_signal = match wait_for_sidecar_ready(&mut ready_receiver, &mut child, None).await {
-        Ok(signal) => signal,
-        Err(error) => {
-            let diagnostics = sidecar_startup_diagnostics_text(&startup_diagnostics);
-            let message = format!("{}; {}", error, diagnostics);
-            logger::log_codex_api_warn(&format!(
-                "[CodexLocalAccess][provider-gateway] sidecar ready 等待失败，将停止进程: {}",
-                message
-            ));
-            let _ = child.kill().await;
-            task.abort();
-            let _ = task.await;
-            return Err(message);
-        }
-    };
-
-    if let Some(ready_port) = ready_signal.port {
-        if ready_port != collection.port {
-            let message = format!(
-                "Codex provider gateway sidecar ready 端口不一致: expected={}, actual={}, host={}",
-                collection.port, ready_port, ready_signal.host
-            );
-            logger::log_codex_api_warn(&format!(
-                "[CodexLocalAccess][provider-gateway] sidecar ready 校验失败，将停止进程: {}",
-                message
-            ));
-            let _ = child.kill().await;
-            task.abort();
-            let _ = task.await;
-            return Err(message);
-        }
-    } else {
-        let message = format!(
-            "Codex provider gateway sidecar ready 事件缺少端口: host={}",
-            ready_signal.host
-        );
-        logger::log_codex_api_warn(&format!(
-            "[CodexLocalAccess][provider-gateway] sidecar ready 校验失败，将停止进程: {}",
-            message
-        ));
-        let _ = child.kill().await;
-        task.abort();
-        let _ = task.await;
-        return Err(message);
-    }
-
-    log_sidecar_proxy_signature(&launch_config.proxy_signature);
-    logger::log_codex_api_info(&format!(
-        "[CodexLocalAccess][provider-gateway] sidecar 已启动: bin={} bind={}:{} base={}",
-        binary.display(),
-        bind_host,
-        collection.port,
-        build_base_url(collection.port)
-    ));
-
-    Ok((child, task, bind_host.to_string()))
 }
 
 async fn stop_spawned_provider_gateway_sidecar(
@@ -3134,7 +3081,9 @@ pub fn has_running_persisted_mixed_model_gateway() -> bool {
         })
 }
 
-async fn stop_all_provider_gateways_for_app_shutdown() -> Vec<GatewayBindEndpoint> {
+async fn stop_all_provider_gateways_for_app_shutdown(
+    mut update_recovery: Option<&mut HashSet<String>>,
+) -> Vec<GatewayBindEndpoint> {
     let _guard = provider_gateway_lifecycle_lock().lock().await;
     let mut preserve_mixed_profiles = HashSet::new();
     let mut configured_profiles = HashMap::new();
@@ -3213,6 +3162,9 @@ async fn stop_all_provider_gateways_for_app_shutdown() -> Vec<GatewayBindEndpoin
         if let Some(endpoint) =
             stop_provider_gateway_runtime_for_reason(&runtime_key, "app_shutdown").await
         {
+            if let Some(keys) = update_recovery.as_deref_mut() {
+                keys.insert(runtime_key);
+            }
             endpoints.push(endpoint);
         }
     }
@@ -3308,6 +3260,21 @@ where
     Ok(started)
 }
 
+pub(crate) fn profile_uses_provider_gateway_account(profile_dir: &Path, account_id: &str) -> bool {
+    let Ok(Some(state)) = load_provider_gateway_profile_state(profile_dir, account_id) else {
+        return false;
+    };
+    let Some(base_url) = codex_account::configured_provider_base_url(profile_dir) else {
+        return false;
+    };
+    let Ok(url) = Url::parse(&base_url) else {
+        return false;
+    };
+    state.port.is_some()
+        && url.port() == state.port
+        && url.host_str().is_some_and(is_loopback_http_host)
+}
+
 pub async fn ensure_provider_gateway_for_dir(
     profile_dir: &Path,
     account_id: &str,
@@ -3317,16 +3284,30 @@ pub async fn ensure_provider_gateway_for_dir(
         return Err("供应商网关账号不能为空".to_string());
     }
 
-    let _guard = provider_gateway_lifecycle_lock().lock().await;
-    let account = codex_account::load_account(account_id)
+    let mut account = codex_account::load_account(account_id)
         .ok_or_else(|| format!("供应商网关账号不存在: {}", account_id))?;
+    super::codex_provider_discovered_models::apply_cached(&mut account).await;
+    ensure_provider_gateway_for_account(profile_dir, &account).await
+}
+
+pub(crate) async fn ensure_provider_gateway_for_account(
+    profile_dir: &Path,
+    account: &CodexAccount,
+) -> Result<(), String> {
+    let _guard = provider_gateway_lifecycle_lock().lock().await;
+    let account_id = account.id.as_str();
     // 持久端口可能已被其它实例/进程占用：先放弃该端口，下面的构建会重新分配一个空闲端口，
     // 避免带着冲突端口启动 sidecar 失败后，后续每次尝试都继续失败。
     stop_profile_writer_before_port_reassignment(profile_dir, account_id).await?;
     release_occupied_provider_gateway_profile_port(profile_dir, account_id).await;
+    let scoped;
+    let account = if codex_account::acp_source(account).is_some() {
+        scoped = acp_account_for_profile(profile_dir,account);
+        &scoped
+    } else { account };
     let (collection, key, provider_gateway) =
-        build_provider_gateway_collection_for_profile(profile_dir, &account)?;
-    let model_slots = provider_gateway_model_slots(&provider_gateway.upstream_models);
+        build_provider_gateway_collection_for_profile(profile_dir, account)?;
+    let model_slots = provider_gateway.map(|gateway| provider_model_slots_for_account(account,&gateway.upstream_models)).unwrap_or_default();
     let runtime_key = provider_gateway_runtime_key(profile_dir, account_id);
     let (endpoint, stopped) =
         stop_provider_gateway_runtime_checked(&runtime_key, "configuration_rebuild").await;
@@ -3335,113 +3316,7 @@ pub async fn ensure_provider_gateway_for_dir(
         wait_for_gateway_port_release(&endpoint.bind_host, endpoint.port).await?;
     }
 
-    if collection.gateway_mode == CodexLocalAccessGatewayMode::Native {
-        return native_ensure_provider_profile(
-            profile_dir,
-            &account,
-            collection,
-            &key,
-            &model_slots,
-        )
-        .await;
-    }
-
-    let sidecar_dir = provider_gateway_sidecar_dir(profile_dir, account_id)?;
-    let runtime_sidecar_dir = sidecar_dir.clone();
-    let default_service_tier =
-        crate::modules::codex_speed::get_app_speed_config_for_dir(profile_dir)
-            .map(|config| codex_app_speed_service_tier(&config.speed))?;
-    // 生图转发账号需要把凭据写进实例 sidecar，否则网关手里只有 API Key 上游。
-    let image_accounts = image_generation_accounts_for_account(&account, &collection);
-    let mut account_overrides: HashMap<String, CodexAccount> = HashMap::new();
-    account_overrides.insert(account.id.clone(), account.clone());
-    for image_account in &image_accounts {
-        account_overrides.insert(image_account.id.clone(), image_account.clone());
-    }
-    let runtime_oauth_account_ids = image_accounts
-        .iter()
-        .filter(|item| !item.is_api_key_auth())
-        .map(|item| item.id.clone())
-        .collect::<Vec<_>>();
-    let launch_config = prepare_sidecar_launch_config_in_dir(
-        &collection,
-        sidecar_dir,
-        HashMap::new(),
-        default_service_tier,
-        account_overrides,
-    )
-    .await?;
-    if probe_sidecar_ready_once(&collection, Duration::from_millis(250))
-        .await
-        .is_ok()
-    {
-        let killed = cleanup_managed_sidecar_port_processes(
-            collection.port,
-            launch_config.config_path.clone(),
-        )
-        .await??;
-        if killed > 0 {
-            logger::log_codex_api_info(&format!(
-                "[CodexLocalAccess][provider-gateway] 已停止旧 sidecar: port={}, killed={}",
-                collection.port, killed
-            ));
-        }
-        wait_for_gateway_port_release(bind_host_for_collection(&collection), collection.port)
-            .await?;
-    }
-
-    let port = collection.port;
-    let (child, task, bind_host) = activate_provider_gateway_profile(
-        profile_dir,
-        &key,
-        || spawn_provider_gateway_sidecar(&collection, &launch_config, false),
-        || async {
-            save_profile_takeover_backup(profile_dir, &key)?;
-            write_local_access_profile_takeover(profile_dir, &collection, Some(&key), false)
-                .await?;
-            cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
-            backup_current_profile_model_before_provider_gateway(
-                profile_dir,
-                &model_slots
-                    .iter()
-                    .map(|slot| slot.client_model.clone())
-                    .collect::<Vec<_>>(),
-            )?;
-            if let Some(default_slot) = preferred_provider_gateway_slot(&account, &model_slots) {
-                write_local_access_profile_model_override(profile_dir, &default_slot.client_model)?;
-            }
-            if !model_slots.is_empty() {
-                write_provider_gateway_model_catalog_with_templates(
-                    profile_dir,
-                    &model_slots,
-                    official_catalog_json_for_provider_gateway(&account)?.as_deref(),
-                    Some(&account),
-                )?;
-            }
-            codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)?;
-            reapply_deepseek_profile_config_overrides(profile_dir, &account)?;
-            Ok(())
-        },
-        |(child, task, bind_host)| async move {
-            stop_spawned_provider_gateway_sidecar(child, task, &bind_host, port).await;
-        },
-    )
-    .await?;
-    let mut runtimes = provider_gateway_runtime_store().lock().await;
-    runtimes.insert(
-        runtime_key,
-        ProviderGatewayRuntime {
-            actual_port: Some(collection.port),
-            actual_bind_host: Some(bind_host),
-            task: Some(task),
-            sidecar_child: Some(child),
-            native_handle: None,
-            sidecar_dir: Some(runtime_sidecar_dir),
-            collection: Some(collection),
-            oauth_account_ids: runtime_oauth_account_ids,
-        },
-    );
-    Ok(())
+    native_ensure_provider_profile(profile_dir, account, collection, &key, &model_slots).await
 }
 
 pub async fn ensure_mixed_model_gateway_for_dir(
@@ -3503,140 +3378,7 @@ pub(crate) async fn ensure_mixed_model_gateway_for_dir_if_current(
     }
     let runtime_key = provider_gateway_runtime_key(profile_dir, MIXED_MODEL_ROUTING_RUNTIME_ID);
 
-    if collection.gateway_mode == CodexLocalAccessGatewayMode::Native {
-        return native_ensure_mixed_profile(
-            profile_dir,
-            &oauth_account.id,
-            collection,
-            &key,
-            &routing,
-            is_current,
-        )
-        .await;
-    }
-
-    let sidecar_dir = provider_gateway_sidecar_dir(profile_dir, MIXED_MODEL_ROUTING_RUNTIME_ID)
-        .map_err(|error| mixed_model_start_error_with_rollback(profile_dir, error))?;
-    let runtime_sidecar_dir = sidecar_dir.clone();
-    let runtime_oauth_account_id = oauth_account.id.clone();
-    let default_service_tier =
-        crate::modules::codex_speed::get_app_speed_config_for_dir(profile_dir)
-            .map(|config| codex_app_speed_service_tier(&config.speed))
-            .map_err(|error| mixed_model_start_error_with_rollback(profile_dir, error))?;
-    let launch_config = match prepare_sidecar_launch_config_in_dir(
-        &collection,
-        sidecar_dir,
-        HashMap::new(),
-        default_service_tier,
-        HashMap::from([(oauth_account.id.clone(), oauth_account)]),
-    )
-    .await
-    {
-        Ok(config) => config,
-        Err(error) => return Err(mixed_model_start_error_with_rollback(profile_dir, error)),
-    };
-    if !is_current() {
-        return Ok(());
-    }
-    if probe_sidecar_ready_once(&collection, Duration::from_millis(250))
-        .await
-        .is_ok()
-    {
-        if !is_current() {
-            return Ok(());
-        }
-        let killed = process::kill_port_processes(collection.port)
-            .map_err(|error| mixed_model_start_error_with_rollback(profile_dir, error))?;
-        if killed > 0 {
-            logger::log_codex_api_info(&format!(
-                "[CodexLocalAccess][mixed-model-routing] 已停止旧 sidecar: port={}, killed={}",
-                collection.port, killed
-            ));
-        }
-        wait_for_gateway_port_release(bind_host_for_collection(&collection), collection.port)
-            .await
-            .map_err(|error| mixed_model_start_error_with_rollback(profile_dir, error))?;
-    }
-
-    if !is_current() {
-        return Ok(());
-    }
-    let (child, task, bind_host) =
-        match spawn_provider_gateway_sidecar(&collection, &launch_config, true).await {
-            Ok(runtime) => runtime,
-            Err(error) => return Err(mixed_model_start_error_with_rollback(profile_dir, error)),
-        };
-
-    if !is_current() {
-        stop_spawned_provider_gateway_sidecar(child, task, &bind_host, collection.port).await;
-        return Ok(());
-    }
-
-    let activation_snapshot =
-        match capture_mixed_model_profile_activation_snapshot(profile_dir, &key) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                stop_spawned_provider_gateway_sidecar(child, task, &bind_host, collection.port)
-                    .await;
-                return Err(mixed_model_start_error_with_rollback(profile_dir, error));
-            }
-        };
-
-    // 混合路由的可见模型清单直接从路由配置推导，因此不依赖、也不修改用户的「模型管理」开关。
-    let catalog_definitions = mixed_model_catalog_definitions(&routing)?;
-    let catalog_model_ids = catalog_definitions
-        .iter()
-        .map(|(model_id, _)| model_id.clone())
-        .collect::<Vec<_>>();
-    let takeover_result = async {
-        save_profile_takeover_backup(profile_dir, &key)?;
-        cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
-        // 记录本次接管前的模型目录状态：停止实例或退出 Cockpit 时按它恢复。
-        if !catalog_model_ids.is_empty() {
-            backup_current_profile_model_before_provider_gateway(profile_dir, &catalog_model_ids)?;
-        }
-        write_local_access_profile_takeover(profile_dir, &collection, Some(&key), false).await?;
-        if !catalog_definitions.is_empty() {
-            write_local_access_profile_model_catalog_with_definitions(
-                profile_dir,
-                false,
-                Some(catalog_definitions.clone()),
-            )?;
-        }
-        codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)
-    }
-    .await;
-    if let Err(error) = takeover_result {
-        stop_spawned_provider_gateway_sidecar(child, task, &bind_host, collection.port).await;
-        if let Err(rollback_error) =
-            rollback_mixed_model_profile_after_start_failure(profile_dir, Some(activation_snapshot))
-        {
-            return Err(format!("{}; 启动失败回滚也失败: {}", error, rollback_error));
-        }
-        return Err(error);
-    }
-
-    let mut runtimes = provider_gateway_runtime_store().lock().await;
-    if !is_current() {
-        drop(runtimes);
-        stop_spawned_provider_gateway_sidecar(child, task, &bind_host, collection.port).await;
-        rollback_mixed_model_profile_after_start_failure(profile_dir, Some(activation_snapshot))?;
-        return Ok(());
-    }
-    runtimes.insert(
-        runtime_key,
-        ProviderGatewayRuntime {
-            actual_port: Some(collection.port),
-            actual_bind_host: Some(bind_host),
-            task: Some(task),
-            sidecar_child: Some(child),
-            native_handle: None,
-            sidecar_dir: Some(runtime_sidecar_dir),
-            collection: Some(collection),
-            oauth_account_ids: vec![runtime_oauth_account_id],
-        },
-    );
-    Ok(())
+    native_ensure_mixed_profile(profile_dir, &oauth_account.id, collection, &key, &routing, is_current).await
 }
 
 pub async fn ensure_bound_oauth_local_gateway_for_dir(
@@ -3664,76 +3406,7 @@ pub async fn ensure_bound_oauth_local_gateway_for_dir(
         wait_for_gateway_port_release(&endpoint.bind_host, endpoint.port).await?;
     }
 
-    if collection.gateway_mode == CodexLocalAccessGatewayMode::Native {
-        return native_ensure_bound_profile(profile_dir, &account, collection, &key).await;
-    }
-
-    let sidecar_dir = provider_gateway_sidecar_dir(profile_dir, account_id)?;
-    let runtime_sidecar_dir = sidecar_dir.clone();
-    let runtime_oauth_account_id = account.id.clone();
-    let default_service_tier =
-        crate::modules::codex_speed::get_app_speed_config_for_dir(profile_dir)
-            .map(|config| codex_app_speed_service_tier(&config.speed))?;
-    let launch_config = prepare_sidecar_launch_config_in_dir(
-        &collection,
-        sidecar_dir,
-        HashMap::new(),
-        default_service_tier,
-        HashMap::from([(account.id.clone(), account)]),
-    )
-    .await?;
-    if probe_sidecar_ready_once(&collection, Duration::from_millis(250))
-        .await
-        .is_ok()
-    {
-        let killed = cleanup_managed_sidecar_port_processes(
-            collection.port,
-            launch_config.config_path.clone(),
-        )
-        .await??;
-        if killed > 0 {
-            logger::log_codex_api_info(&format!(
-                "[CodexLocalAccess][bound-oauth-local-gateway] 已停止旧 sidecar: port={}, killed={}",
-                collection.port, killed
-            ));
-        }
-        wait_for_gateway_port_release(bind_host_for_collection(&collection), collection.port)
-            .await?;
-    }
-
-    let port = collection.port;
-    let (child, task, bind_host) = activate_provider_gateway_profile(
-        profile_dir,
-        &key,
-        || spawn_provider_gateway_sidecar(&collection, &launch_config, false),
-        || async {
-            save_profile_takeover_backup(profile_dir, &key)?;
-            write_local_access_profile_takeover(profile_dir, &collection, Some(&key), false)
-                .await?;
-            cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
-            codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)?;
-            Ok(())
-        },
-        |(child, task, bind_host)| async move {
-            stop_spawned_provider_gateway_sidecar(child, task, &bind_host, port).await;
-        },
-    )
-    .await?;
-    let mut runtimes = provider_gateway_runtime_store().lock().await;
-    runtimes.insert(
-        runtime_key,
-        ProviderGatewayRuntime {
-            actual_port: Some(collection.port),
-            actual_bind_host: Some(bind_host),
-            task: Some(task),
-            sidecar_child: Some(child),
-            native_handle: None,
-            sidecar_dir: Some(runtime_sidecar_dir),
-            collection: Some(collection),
-            oauth_account_ids: vec![runtime_oauth_account_id],
-        },
-    );
-    Ok(())
+    native_ensure_bound_profile(profile_dir, &account, collection, &key).await
 }
 
 include!("codex_local_access_grok_auth_sync.rs");
@@ -3901,4 +3574,279 @@ pub fn reload_provider_gateway_for_profile_in_background(
             )),
         }
     });
+}
+
+#[cfg(test)]
+mod provider_catalog_reasoning_tests {
+    use super::*;
+
+    const ASTRA: &str = "gpt-6.3-astra";
+
+    fn slot(client: &str, upstream: &str) -> ProviderGatewayModelSlot {
+        ProviderGatewayModelSlot {
+            client_model: client.into(),
+            upstream_model: upstream.into(),
+        }
+    }
+
+    fn render(client: &str, upstream: &str) -> Value {
+        let text = build_provider_model_catalog_json(&[slot(client, upstream)]).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn provider_windows_follow_the_upstream_without_changing_the_client_id() {
+        for (client, upstream, window, max) in [
+            (ASTRA, ASTRA, 272_000, 872_000),
+            ("gpt-5.6-luna", ASTRA, 272_000, 872_000),
+            ("gpt-5.6-sol", "gpt-6.2-sol", 500_000, 872_000),
+            ("gpt-5.6-sol", "vendor/gpt-6.3-astra", 128_000, 128_000),
+            ("gpt-5.6-sol", "gpt-6.3-astra-preview", 128_000, 128_000),
+        ] {
+            let slots = [slot(client, upstream)];
+            let raw = build_provider_model_catalog_json(&slots).unwrap();
+            let text =
+                decorate_catalog_context_windows(&raw, &slots, &HashMap::new(), None, None).unwrap();
+            let catalog: Value = serde_json::from_str(&text).unwrap();
+            let row = &catalog["models"][0];
+            assert_eq!(row["slug"], client);
+            assert_eq!(row["display_name"], upstream);
+            assert_eq!(row["context_window"], window, "{upstream}");
+            assert_eq!(row["max_context_window"], max, "{upstream}");
+            assert_eq!(
+                row["auto_compact_token_limit"],
+                window * 9 / 10,
+                "{upstream}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_windows_keep_explicit_limits_and_refresh_old_disk_catalog_on_activation() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join(CODEX_PROVIDER_MODEL_CATALOG_FILE);
+        let slots = [slot("gpt-5.6-luna", ASTRA)];
+        let raw = build_provider_model_catalog_json(&slots).unwrap();
+        for (explicit, expected) in [
+            (HashMap::new(), 160_000),
+            (HashMap::from([(ASTRA.to_owned(), 128_000)]), 128_000),
+            (
+                HashMap::from([("gpt-5.6-luna".to_owned(), 200_000)]),
+                200_000,
+            ),
+        ] {
+            let text =
+                decorate_catalog_context_windows(&raw, &slots, &explicit, Some(160_000), None).unwrap();
+            let catalog: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(catalog["models"][0]["context_window"], expected);
+            assert_eq!(
+                catalog["models"][0]["auto_compact_token_limit"],
+                expected * 9 / 10
+            );
+        }
+        let old =
+            decorate_catalog_context_windows(&raw, &slots, &HashMap::new(), Some(128_000), None).unwrap();
+        let cache = profile.path().join(CODEX_MODEL_CACHE_FILE);
+        std::fs::write(&cache, &old).unwrap();
+        std::fs::write(&path, old).unwrap();
+        crate::modules::codex_managed_model_catalog_version::write_managed_catalog_meta(&path)
+            .unwrap();
+        for _ in 0..2 {
+            write_provider_gateway_model_catalog(profile.path(), &slots).unwrap();
+            assert!(!cache.exists());
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["models"][0]["context_window"], 272_000);
+            assert_eq!(saved["models"][0]["auto_compact_token_limit"], 244_800);
+            assert!(!codex_account::rebuild_stale_managed_model_catalog(profile.path()).unwrap());
+        }
+    }
+
+    #[test]
+    fn provider_windows_match_the_native_models_endpoint_for_chat_shells() {
+        let mut pool: CodexLocalAccessCollection = serde_json::from_value(json!({
+            "enabled": true, "port": 1455, "apiKey": "fixture", "accountIds": ["chat"],
+            "createdAt": 1, "updatedAt": 1
+        }))
+        .unwrap();
+        let mut account = CodexAccount::new_api_key(
+            "chat".into(),
+            "fixture@example.invalid".into(),
+            "chat-search-test".into(),
+            CodexApiProviderMode::Custom,
+            Some("http://127.0.0.1:1/v1".into()),
+            None,
+            None,
+            vec![ASTRA.into()],
+        );
+        account.api_wire_api = Some("chat_completions".into());
+        let mut key = build_local_access_api_key(None);
+        key.provider_gateway = Some(
+            serde_json::from_value(json!({
+                "apiKey": "chat-search-test", "baseUrl": "http://127.0.0.1:1/v1",
+                "upstreamModel": ASTRA, "wireApi": "chat_completions"
+            }))
+            .unwrap(),
+        );
+        let slots = allocate_provider_model_slots(&account.api_model_catalog);
+        apply_provider_gateway_model_slots(&mut pool, slots.clone());
+        let profile = tempfile::tempdir().unwrap();
+        for (window, search) in [(272_000, false), (272_000, true), (128_000, true)] {
+            crate::modules::codex_provider_tool_search::fixture(
+                "http://127.0.0.1:1/v1", "chat-search-test", "chat_completions",
+                json!({"data":[{"id":ASTRA, "supports_search_tool":search}]}),
+            );
+            if window == 128_000 {
+                account
+                    .api_model_context_windows
+                    .insert(ASTRA.into(), window);
+            }
+            let text =
+                render_provider_gateway_model_catalog(profile.path(), &slots, None, Some(&account))
+                    .unwrap();
+            let disk: Value = serde_json::from_str(&text).unwrap();
+            let live = native_catalog(&pool, Some(&key), std::slice::from_ref(&account)).unwrap();
+            let shell = &slots[0].client_model;
+            let row = live["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["slug"] == shell.as_str())
+                .unwrap();
+            for entry in [row, &disk["models"][0]] {
+                assert_eq!(entry["context_window"], window);
+                assert_eq!(entry["max_context_window"], if window == 272_000 { 872_000 } else { window });
+                assert_eq!(entry["auto_compact_token_limit"], window * 9 / 10);
+                assert_eq!(entry["supports_search_tool"], search);
+            }
+        }
+        account.api_wire_api = Some("responses".into());
+        key.provider_gateway.as_mut().unwrap().wire_api = Some("responses".into());
+        for (setting, supports_search, mode) in [
+            (None, false, "direct"),
+            (Some("search"), true, "direct"),
+            (Some("code_mode_only"), true, "code_mode_only"),
+            (None, false, "direct"),
+        ] {
+            account.api_responses_tools = setting.map(str::to_owned);
+            let disk: Value = serde_json::from_str(
+                &render_provider_gateway_model_catalog(profile.path(), &slots, None, Some(&account)).unwrap()
+            ).unwrap();
+            let live = native_catalog(&pool, Some(&key), std::slice::from_ref(&account)).unwrap();
+            for catalog in [&disk, &live] {
+                let row = catalog["models"].as_array().unwrap().iter()
+                    .find(|row| row["slug"] == slots[0].client_model).unwrap();
+                assert_eq!(row["supports_search_tool"], supports_search);
+                assert_eq!(row["tool_mode"], mode);
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_astra_uses_its_own_reasoning_levels_and_keeps_the_shell() {
+        let template = codex_protocol::known_codex_model_template(ASTRA).unwrap();
+        assert!(template["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|level| level["effort"] == "persistent"));
+
+        for client in ["gpt-5.6-luna", "gpt-5.6-terra"] {
+            let catalog = render(client, ASTRA);
+            let model = &catalog["models"][0];
+            assert_eq!(model["slug"], client);
+            assert_eq!(model["display_name"], ASTRA);
+            assert_eq!(model["description"], ASTRA);
+            assert_eq!(model["visibility"], "list");
+            for field in ["supported_reasoning_levels", "default_reasoning_level"] {
+                assert_eq!(model[field], template[field], "{client}: {field}");
+            }
+            let original = render(client, client);
+            for field in ["priority", "context_window", "service_tiers", "tool_mode"] {
+                assert_eq!(model[field], original["models"][0][field], "{field}");
+            }
+            assert_eq!(catalog["models"][1], original["models"][1]);
+        }
+    }
+
+    #[test]
+    fn namespaced_gpt_uses_upstream_instructions_without_changing_the_wire_id() {
+        let upstream = "渠道/gpt-6.3-astra";
+        let astra = codex_protocol::known_codex_model_template(ASTRA).unwrap();
+        let slot = allocate_provider_model_slots(&[upstream.into()]).remove(0);
+        assert_eq!(slot.upstream_model, upstream);
+        for client in [upstream, slot.client_model.as_str()] {
+            let catalog = render(client, upstream);
+            let row = &catalog["models"][0];
+            assert_eq!(row["slug"], client);
+            assert_eq!(row["display_name"], upstream);
+            for field in ["base_instructions", "model_messages"] {
+                assert!(row.get(field) == astra.get(field), "wrong {field} for {client}");
+            }
+        }
+        for other in ["vendor/gpt-6.3-astra-preview", "vendor/nested/gpt-6.3-astra"] {
+            let row = render(other, other);
+            assert!(row["models"][0]["model_messages"] != astra["model_messages"]);
+        }
+    }
+
+    #[test]
+    fn other_upstreams_do_not_inherit_astra_reasoning() {
+        let client = "gpt-5.6-terra";
+        let shell = render(client, client);
+        for upstream in ["gpt-6.3-astra-preview", "vendor/gpt-6.3-astra", "custom"] {
+            let catalog = render(client, upstream);
+            for field in ["supported_reasoning_levels", "default_reasoning_level"] {
+                assert_eq!(catalog["models"][0][field], shell["models"][0][field]);
+            }
+        }
+        let luna = render(client, "gpt-6-luna");
+        let template = codex_protocol::known_codex_model_template("gpt-6-luna").unwrap();
+        assert_eq!(
+            luna["models"][0]["supported_reasoning_levels"],
+            template["supported_reasoning_levels"]
+        );
+    }
+
+    #[test]
+    fn explicit_provider_reasoning_limits_take_precedence() {
+        let client = "gpt-5.6-luna";
+        let levels = json!([{"effort":"high","description":"Provider high"}]);
+        let official = json!({"models":[{
+            "slug": ASTRA, "supported_reasoning_levels": levels,
+            "default_reasoning_level": "high"
+        }]});
+        let text = build_official_template_mapped_catalog_json(
+            &[slot(client, ASTRA)],
+            &official.to_string(),
+        )
+        .unwrap();
+        let catalog: Value = serde_json::from_str(&text).unwrap();
+        let model = &catalog["models"][0];
+        assert_eq!(model["slug"], client);
+        assert_eq!(model["supported_reasoning_levels"], levels);
+        assert_eq!(model["default_reasoning_level"], "high");
+    }
+
+    #[test]
+    fn startup_keeps_the_last_provider_mapping_on_disk() {
+        let profile = tempfile::tempdir().unwrap();
+        for (client, upstream) in [
+            ("gpt-5.6-luna", ASTRA),
+            ("gpt-5.6-terra", ASTRA),
+            ("gpt-5.6-terra", "gpt-6-luna"),
+        ] {
+            write_provider_gateway_model_catalog(profile.path(), &[slot(client, upstream)])
+                .unwrap();
+            assert!(!codex_account::rebuild_stale_managed_model_catalog(profile.path()).unwrap());
+            let file = profile.path().join(CODEX_PROVIDER_MODEL_CATALOG_FILE);
+            let catalog: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let model = &catalog["models"][0];
+            assert_eq!(model["slug"], client);
+            assert_eq!(model["display_name"], upstream);
+            let template = codex_protocol::known_codex_model_template(upstream).unwrap();
+            for field in ["supported_reasoning_levels", "default_reasoning_level"] {
+                assert_eq!(model[field], template[field], "{upstream}: {field}");
+            }
+        }
+    }
 }

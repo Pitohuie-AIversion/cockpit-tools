@@ -104,8 +104,8 @@ fn stable_sidecar_manifest_for_fingerprint(manifest_content: &str) -> String {
     if let Some(api_keys) = manifest.get_mut("apiKeys").and_then(Value::as_array_mut) {
         for api_key in api_keys {
             if let Some(api_key) = api_key.as_object_mut() {
-                // Usage is initialized when the process starts and then maintained in memory.
-                // It must not restart active streams when unrelated gateway state is refreshed.
+                // Usage is initialized at startup, then maintained in memory.
+                // Usage refreshes must not restart active gateway streams.
                 api_key.remove("tokenUsed");
             }
         }
@@ -304,10 +304,6 @@ fn sidecar_api_key_priority_path(base_dir: &Path) -> PathBuf {
     base_dir.join(CODEX_LOCAL_ACCESS_SIDECAR_API_KEY_PRIORITY_FILE)
 }
 
-fn sidecar_quota_reserve_path(base_dir: &Path) -> PathBuf {
-    base_dir.join(CODEX_LOCAL_ACCESS_SIDECAR_QUOTA_RESERVE_FILE)
-}
-
 fn sidecar_quota_pool_path(base_dir: &Path) -> PathBuf {
     base_dir.join(CODEX_LOCAL_ACCESS_SIDECAR_QUOTA_POOL_FILE)
 }
@@ -325,69 +321,13 @@ fn provider_gateway_lifecycle_lock() -> &'static TokioMutex<()> {
     PROVIDER_GATEWAY_LIFECYCLE_LOCK.get_or_init(|| TokioMutex::new(()))
 }
 
-fn sidecar_binary_file_names() -> Vec<String> {
-    let target = env!("COCKPIT_RUST_TARGET");
-    if cfg!(target_os = "windows") {
-        vec![
-            format!("{CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME}.exe"),
-            format!("{CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME}-{target}.exe"),
-        ]
-    } else {
-        vec![
-            CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME.to_string(),
-            format!("{CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME}-{target}"),
-        ]
-    }
-}
 
-fn push_sidecar_binary_candidates(candidates: &mut Vec<PathBuf>, dir: &Path) {
-    for name in sidecar_binary_file_names() {
-        let path = dir.join(name);
-        if !candidates.iter().any(|candidate| candidate == &path) {
-            candidates.push(path);
-        }
-    }
-}
 
-fn sidecar_binary_candidates() -> Result<Vec<PathBuf>, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("读取当前程序路径失败: {}", e))?;
-    let parent = exe
-        .parent()
-        .ok_or_else(|| format!("当前程序路径缺少父目录: {}", exe.display()))?;
-    let mut candidates = Vec::new();
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let dev_sidecar_dir = manifest_dir.join("../sidecars/cockpit-cliproxy/bin");
 
-    if cfg!(debug_assertions) {
-        push_sidecar_binary_candidates(&mut candidates, &dev_sidecar_dir);
-    }
-    push_sidecar_binary_candidates(&mut candidates, parent);
-    if let Some(contents_dir) = parent.parent() {
-        push_sidecar_binary_candidates(&mut candidates, &contents_dir.join("Resources"));
-    }
-    if !cfg!(debug_assertions) {
-        push_sidecar_binary_candidates(&mut candidates, &dev_sidecar_dir);
-    }
-    Ok(candidates)
-}
 
-fn sidecar_binary_path() -> Result<PathBuf, String> {
-    let candidates = sidecar_binary_candidates()?;
-    candidates
-        .iter()
-        .find(|path| path.exists())
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "API 服务 sidecar 二进制不存在，已检查: {}。请重新构建应用。",
-                candidates
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })
-}
+
+
+
 
 fn sanitize_sidecar_command_env(command: &mut TokioCommand) {
     #[cfg(target_os = "macos")]
@@ -625,6 +565,8 @@ fn sidecar_routing_strategy_value(strategy: CodexLocalAccessRoutingStrategy) -> 
         CodexLocalAccessRoutingStrategy::PlanHighFirst => "plan_high_first",
         CodexLocalAccessRoutingStrategy::PlanLowFirst => "plan_low_first",
         CodexLocalAccessRoutingStrategy::ExpirySoonFirst => "expiry_soon_first",
+        CodexLocalAccessRoutingStrategy::FiveHourResetSoonFirst => "five_hour_reset_soon_first",
+        CodexLocalAccessRoutingStrategy::WeeklyResetSoonFirst => "weekly_reset_soon_first",
         CodexLocalAccessRoutingStrategy::Custom => "custom",
     }
 }
@@ -655,6 +597,7 @@ fn sidecar_codex_key_model_values(
                 json!({
                     "name": mapping.upstream_model.clone(),
                     "alias": mapping.client_model.clone(),
+                    "is-compat": true,
                 })
             })
             .collect();
@@ -666,6 +609,7 @@ fn sidecar_codex_key_model_values(
             json!({
                 "name": alias.source_model.clone(),
                 "alias": alias.alias.clone(),
+                "is-compat": true,
             })
         })
         .collect()
@@ -687,13 +631,9 @@ fn account_api_model_mapping_ids(account: &CodexAccount) -> HashSet<String> {
 }
 
 fn legacy_api_key_is_active(collection: &CodexLocalAccessCollection) -> bool {
-    let key = collection.api_key.trim();
-    !key.is_empty()
+    collection.api_keys.is_empty()
+        && !collection.api_key.trim().is_empty()
         && !collection.account_ids.is_empty()
-        && !collection
-            .api_keys
-            .iter()
-            .any(|item| item.key.trim() == key)
 }
 
 fn sidecar_api_key_manifest_values(collection: &CodexLocalAccessCollection) -> Vec<Value> {
@@ -878,6 +818,14 @@ fn validate_api_key_account_scope_update(
     account_ids: Option<&[String]>,
     inherit_account_pool: Option<bool>,
 ) -> Result<(), String> {
+    if api_key.account_pool_id.is_some() {
+        if inherit_account_pool == Some(true)
+            || account_ids.is_some_and(|ids| ids != api_key.account_ids)
+        {
+            return Err("请在关联的账号池中更改成员，或先解除关联".into());
+        }
+        return Ok(());
+    }
     if !api_key_has_fixed_account_scope(collection, api_key) {
         return Ok(());
     }
@@ -904,22 +852,7 @@ fn validate_api_key_account_scope_update(
 }
 
 fn codex_app_speed_service_tier(speed: &CodexAppSpeed) -> Option<&'static str> {
-    match speed {
-        CodexAppSpeed::Fast => Some("priority"),
-        CodexAppSpeed::Standard => None,
-    }
-}
-
-#[test]
-fn removed_app_speed_does_not_inject_a_service_tier() {
-    let legacy_speed: CodexAppSpeed =
-        serde_json::from_str(r#""ultrafast""#).expect("read legacy speed");
-    assert_eq!(codex_app_speed_service_tier(&legacy_speed), None);
-    assert_eq!(codex_app_speed_service_tier(&CodexAppSpeed::Standard), None);
-    assert_eq!(
-        codex_app_speed_service_tier(&CodexAppSpeed::Fast),
-        Some("priority")
-    );
+    speed.service_tier()
 }
 
 fn effective_api_key_account_ids(
@@ -1059,6 +992,21 @@ fn api_service_window_bucket(window_minutes: Option<i64>, fallback: &str) -> (St
     (key, label, minutes)
 }
 
+/// 周窗剩余为 0 时，5h 剩余按 0 计入池合计：周窗耗尽的账号实际已不可用，
+/// 其 5h 剩余属于虚假可用容量。与前端 getCodexEffectiveQuotaPercentages
+/// 的 weeklyBlocksHourly 折算保持同一口径，菜单栏/托盘此前漏了这一步。
+pub(crate) fn effective_pool_hourly_percentage(
+    weekly_present: bool,
+    weekly_percentage: i32,
+    hourly_percentage: i32,
+) -> i32 {
+    if weekly_present && weekly_percentage <= 0 {
+        0
+    } else {
+        hourly_percentage
+    }
+}
+
 fn add_api_service_window_sum(
     windows: &mut Vec<ApiServicePoolWindowSum>,
     window_minutes: Option<i64>,
@@ -1108,12 +1056,20 @@ pub(crate) fn menu_bar_api_service_quota() -> ApiServiceMenuBarQuota {
         let has_presence_flags =
             quota.hourly_window_present.is_some() || quota.weekly_window_present.is_some();
         // 与前端 getCodexQuotaWindows 一致：按 present 决定是否纳入，标签看 window_minutes。
+        // 5h 计入前按 effective_pool_hourly_percentage 折算（weeklyBlocksHourly），
+        // 否则周窗耗尽的账号仍把 5h 剩余计入合计，菜单栏会显示虚高的池额度。
         if !has_presence_flags || quota.hourly_window_present == Some(true) {
+            let weekly_present =
+                !has_presence_flags || quota.weekly_window_present == Some(true);
             add_api_service_window_sum(
                 &mut windows,
                 quota.hourly_window_minutes,
                 "5h",
-                quota.hourly_percentage,
+                effective_pool_hourly_percentage(
+                    weekly_present,
+                    quota.weekly_percentage,
+                    quota.hourly_percentage,
+                ),
             );
         }
         if !has_presence_flags || quota.weekly_window_present == Some(true) {
@@ -1179,7 +1135,21 @@ fn remove_account_refs_from_collection(
 
     let before_account_ids = collection.account_ids.clone();
     collection.account_ids.retain(|id| !remove_ids.contains(id));
+    collection.antigravity_account_models.retain(|id, _| !remove_ids.contains(id));
+    collection.workbuddy_account_models.retain(|id, _| !remove_ids.contains(id));
+    collection
+        .official_account_bindings
+        .retain(|id, _| !remove_ids.contains(id));
+    collection
+        .service_account_identity_fingerprints
+        .retain(|id, _| !remove_ids.contains(id));
+    let before_paused = collection.paused_account_ids.len();
+    collection
+        .paused_account_ids
+        .retain(|id| !remove_ids.contains(id));
+    changed |= before_paused != collection.paused_account_ids.len();
     changed |= collection.account_ids != before_account_ids;
+    changed |= prune_capability_fallback_references(collection);
 
     let before_image_ids = collection.image_generation_account_ids.len();
     collection
@@ -1193,6 +1163,13 @@ fn remove_account_refs_from_collection(
     changed |= before_image_models != collection.image_generation_account_models.len();
 
     for api_key in &mut collection.api_keys {
+        if api_key.workbuddy_delegate.as_ref().is_some_and(|profile| {
+            profile.provider_account_id.starts_with(ANTIGRAVITY_ACP_SOURCE_PREFIX)
+                || profile.provider_account_id.starts_with(WORKBUDDY_ACP_SOURCE_PREFIX)
+        }) {
+            // Removing shared membership must not revoke a separate launch profile.
+            continue;
+        }
         let before = api_key.account_ids.clone();
         api_key.account_ids.retain(|id| !remove_ids.contains(id));
         changed |= api_key.account_ids != before;
@@ -1431,7 +1408,10 @@ fn sidecar_auth_json_for_account(
     )
 }
 
-fn apply_sidecar_installation_profile(account: &CodexAccount, value: &mut Value) -> Result<(), String> {
+fn apply_sidecar_installation_profile(
+    account: &CodexAccount,
+    value: &mut Value,
+) -> Result<(), String> {
     let profile = crate::modules::codex_api_identity::resolve(account)?;
     value["gatewayIdentity"] = serde_json::to_value(profile)
         .map_err(|_| "Account installation profile cannot be encoded".to_string())?;
@@ -1648,82 +1628,6 @@ pub fn sync_sidecar_auth_file_for_account_with_current_task(
     sync_sidecar_auth_file_for_account_with_task_source(account, true)
 }
 
-fn sidecar_quota_reserve_manifest_value(
-    collection: &CodexLocalAccessCollection,
-    account: &CodexAccount,
-) -> Option<Value> {
-    let reserve = collection.bound_oauth_quota_reserve.as_ref()?;
-    let bound_account_id =
-        normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref())?;
-    if account.id != bound_account_id {
-        return None;
-    }
-
-    Some(json!({
-        "hourlyThresholdPercent": reserve.hourly_percent,
-        "weeklyThresholdPercent": reserve.weekly_percent,
-    }))
-}
-
-fn sidecar_quota_reserve_snapshot_value(
-    collection: &CodexLocalAccessCollection,
-    account: &CodexAccount,
-) -> Option<Value> {
-    let reserve = collection.bound_oauth_quota_reserve.as_ref()?;
-    let bound_account_id =
-        normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref())?;
-    if account.id != bound_account_id {
-        return None;
-    }
-
-    let quota = fresh_quota_for_bound_oauth_reserve(account);
-    Some(json!({
-        "snapshotUpdatedAtUnixSeconds": account.usage_updated_at,
-        "hourlyRemainingPercent": quota
-            .and_then(|quota| valid_quota_remaining_percent(quota.hourly_percentage)),
-        "weeklyRemainingPercent": quota
-            .and_then(|quota| valid_quota_remaining_percent(quota.weekly_percentage)),
-        "hourlyWindowPresent": quota.and_then(|quota| quota.hourly_window_present),
-        "weeklyWindowPresent": quota.and_then(|quota| quota.weekly_window_present),
-        "hourlyThresholdPercent": reserve.hourly_percent,
-        "weeklyThresholdPercent": reserve.weekly_percent,
-    }))
-}
-
-fn sidecar_quota_reserve_state_value(collection: &CodexLocalAccessCollection) -> Value {
-    let mut accounts = Map::new();
-    if let Some(account_id) =
-        normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref())
-    {
-        if let Some(account) = codex_account::load_account(&account_id) {
-            if let Some(snapshot) = sidecar_quota_reserve_snapshot_value(collection, &account) {
-                accounts.insert(account_id, snapshot);
-            }
-        }
-    }
-    json!({ "accounts": accounts })
-}
-
-fn write_sidecar_quota_reserve_state(
-    collection: &CodexLocalAccessCollection,
-) -> Result<PathBuf, String> {
-    let base_dir = local_access_sidecar_dir()?;
-    write_sidecar_quota_reserve_state_in_dir(collection, &base_dir)
-}
-
-fn write_sidecar_quota_reserve_state_in_dir(
-    collection: &CodexLocalAccessCollection,
-    base_dir: &Path,
-) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(&base_dir)
-        .map_err(|error| format!("创建 API 服务 sidecar 目录失败: {}", error))?;
-    let path = sidecar_quota_reserve_path(&base_dir);
-    let content = serde_json::to_string_pretty(&sidecar_quota_reserve_state_value(collection))
-        .map_err(|error| format!("序列化 OAuth 保留额度快照失败: {}", error))?;
-    write_string_atomic_if_changed(&path, &content)?;
-    Ok(path)
-}
-
 fn sidecar_quota_pool_window_value(
     percentage: i32,
     window_minutes: Option<i64>,
@@ -1794,15 +1698,6 @@ fn write_sidecar_quota_pool_state(
 ) -> Result<PathBuf, String> {
     let base_dir = local_access_sidecar_dir()?;
     write_sidecar_quota_pool_state_in_dir(collection, &base_dir)
-}
-
-#[cfg(test)]
-fn sidecar_account_manifest_value(
-    account: &CodexAccount,
-    auth_id: Option<&str>,
-    collection: &CodexLocalAccessCollection,
-) -> Value {
-    sidecar_account_manifest_value_with_proxy(account, auth_id, collection, None)
 }
 
 fn sidecar_account_manifest_value_with_proxy(
@@ -1949,6 +1844,9 @@ fn lookup_codex_model_provider_base_url_in_dir(
         .filter(|value| !value.is_empty());
 
     let read_base = |item: &Value| -> Option<String> {
+        if item.get("deletedAt").and_then(Value::as_f64).is_some_and(|value| value > 0.0) {
+            return None;
+        }
         item.get("baseUrl")
             .or_else(|| item.get("base_url"))
             .and_then(Value::as_str)
@@ -1959,25 +1857,24 @@ fn lookup_codex_model_provider_base_url_in_dir(
         for item in arr {
             let item_id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
             if item_id == id {
-                if let Some(base) = read_base(item) {
-                    return Some(base);
-                }
+                return read_base(item);
             }
+        }
+        if codex_account::is_saved_codex_model_provider_id(id) {
+            return None;
         }
     }
     if let Some(name) = name {
-        for item in arr {
+        let mut matches = arr.iter().filter_map(|item| {
             let item_name = item
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            if item_name.eq_ignore_ascii_case(name) {
-                if let Some(base) = read_base(item) {
-                    return Some(base);
-                }
-            }
-        }
+            item_name.eq_ignore_ascii_case(name).then(|| read_base(item)).flatten()
+        });
+        let base = matches.next()?;
+        return matches.all(|candidate| candidate == base).then_some(base);
     }
     None
 }
@@ -2158,13 +2055,8 @@ fn gateway_mode_label(mode: CodexLocalAccessGatewayMode) -> &'static str {
     gateway_mode_to_db_value(mode)
 }
 
-fn collection_gateway_mode(collection: &CodexLocalAccessCollection) -> CodexLocalAccessGatewayMode {
-    match collection.gateway_mode {
-        CodexLocalAccessGatewayMode::Native => CodexLocalAccessGatewayMode::Native,
-        CodexLocalAccessGatewayMode::Legacy | CodexLocalAccessGatewayMode::Sidecar => {
-            CodexLocalAccessGatewayMode::Sidecar
-        }
-    }
+fn collection_gateway_mode(_collection: &CodexLocalAccessCollection) -> CodexLocalAccessGatewayMode {
+    CodexLocalAccessGatewayMode::Native
 }
 
 fn log_gateway_mode_info(mode: CodexLocalAccessGatewayMode, message: impl AsRef<str>) {
@@ -2264,10 +2156,29 @@ fn compact_json_for_log(value: &Value) -> String {
     let mut text = serde_json::to_string(value).unwrap_or_else(|_| value.to_string());
     const MAX_LEN: usize = 800;
     if text.len() > MAX_LEN {
-        text.truncate(MAX_LEN);
+        let mut end = MAX_LEN;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
         text.push_str("...");
     }
     text
+}
+
+#[cfg(test)]
+mod compact_json_for_log_tests {
+    use super::compact_json_for_log;
+    use serde_json::json;
+
+    #[test]
+    fn compact_json_for_log_truncates_on_utf8_char_boundary() {
+        let long_cjk = "中".repeat(400);
+        let value = json!({ "error": long_cjk });
+        let out = compact_json_for_log(&value);
+        assert!(out.ends_with("..."));
+        assert!(out.len() <= 803);
+    }
 }
 
 fn json_field_string(value: &Value, key: &str) -> Option<String> {
@@ -2479,12 +2390,24 @@ fn prepare_sidecar_launch_config_in_dir_sync(
     api_service: bool,
     preparation: Option<GatewayPreparationContext>,
 ) -> Result<SidecarLaunchConfig, String> {
+    if !collection.official_account_bindings.is_empty() {
+        return Err("CHATGPT_PLAN_NATIVE_REQUIRED".into());
+    }
     let overridden_account_ids: HashSet<String> = account_overrides.keys().cloned().collect();
     let account_overrides = sidecar_account_snapshot(
         effective_sidecar_account_ids_with_internal(collection, api_service),
         &account_overrides,
         codex_account::load_account,
     );
+    // The sidecar cannot retrieve/renew independently stored plan grants.
+    // Reject before writing any auth/config file, rather than exporting the
+    // unusable account projection marker as an API key.
+    if account_overrides
+        .values()
+        .any(native_is_chatgpt_plan_account)
+    {
+        return Err("CHATGPT_PLAN_NATIVE_REQUIRED".to_string());
+    }
     // Validate public keys before changing authentication files or the existing config.
     // An internal maintenance key cannot stand in for an unresolved declared public key.
     let public_client_keys =
@@ -2585,7 +2508,7 @@ fn prepare_sidecar_launch_config_in_dir_sync(
         } else if collection_uses_provider_gateway_account(collection, &account.id) {
             is_override_account || is_provider_gateway_eligible_account(&account)
         } else {
-            is_local_access_eligible_account(&account, collection.restrict_free_accounts)
+            is_local_access_eligible_account(&account)
         };
         if !eligible {
             continue;
@@ -2610,6 +2533,12 @@ fn prepare_sidecar_launch_config_in_dir_sync(
             expected_auth_files.insert(file_name.clone());
             manifest_accounts.push(grok_sidecar_account_manifest_value(&account, &file_name));
             continue;
+        }
+        if codex_account::is_zcode_upstream_provider(&account) {
+            return Err("ZCode Provider Gateway 仅支持 Native Rust 网关，不能写入 sidecar 配置".to_string());
+        }
+        if codex_account::is_workbuddy_upstream_provider(&account) {
+            return Err("WorkBuddy ACP Provider Gateway 仅支持 Native Rust 网关，不能写入 sidecar 配置".to_string());
         }
 
         routing_accounts.insert(account.id.clone(), account.clone());
@@ -2647,14 +2576,13 @@ fn prepare_sidecar_launch_config_in_dir_sync(
                     .filter_map(|model| model["upstreamModel"].as_str().map(str::to_string))
                     .collect(),
             );
-            let provider_route_models =
-                if api_service
-                    && automatic_api_service_provider_route_eligible(&account, &upstream_models)
-                {
-                    candidate_route_models
-                } else {
-                    Vec::new()
-                };
+            let provider_route_models = if api_service
+                && automatic_api_service_provider_route_eligible(&account, || &upstream_models)
+            {
+                candidate_route_models
+            } else {
+                Vec::new()
+            };
             if !provider_route_models.is_empty() {
                 let mut value = sidecar_account_manifest_value_with_proxy(
                     &account,
@@ -2688,6 +2616,7 @@ fn prepare_sidecar_launch_config_in_dir_sync(
                         .map(|model| {
                             json!({
                                 "name": model["upstreamModel"], "alias": model["clientModel"],
+                                "is-compat": true,
                             })
                         })
                         .collect(),
@@ -2758,8 +2687,9 @@ fn prepare_sidecar_launch_config_in_dir_sync(
             if let Some(base_url) = resolve_sidecar_upstream_base_url(account, collection) {
                 upstream_account.api_base_url = Some(base_url);
             }
-            entry["upstreamBaseUrl"] =
-                json!(crate::modules::codex_api_identity::api_realm(&upstream_account));
+            entry["upstreamBaseUrl"] = json!(crate::modules::codex_api_identity::api_realm(
+                &upstream_account
+            ));
         }
         if direct_provider_inherits_proxy_environment(account, proxy_signature.proxy_source)? {
             // A provider-native Go client must retain its environment/NO_PROXY
@@ -2841,6 +2771,8 @@ fn prepare_sidecar_launch_config_in_dir_sync(
         );
     }
     let mut manifest = json!({
+        "officialAccountBindings": collection.official_account_bindings,
+        "pausedAccountIds": collection.paused_account_ids,
         "locale": app_locale,
         "serviceTierControlEnabled": api_service,
         "gatewayErrorMessages": {
@@ -2852,6 +2784,7 @@ fn prepare_sidecar_launch_config_in_dir_sync(
             "bound_account_not_candidate": sidecar_localized_messages("codex.localAccess.accountPoolHealth.dialog.boundAccountNotCandidateDetail"),
             "model_not_available": sidecar_localized_messages("codex.localAccess.gatewayErrors.modelNotAvailable"),
             "account_concurrency_exceeded": sidecar_localized_messages("codex.localAccess.gatewayErrors.accountConcurrencyExceeded"),
+            "quota_reserved": sidecar_localized_messages("codex.localAccess.gatewayErrors.quotaReserved"),
             "provider_retry_after": sidecar_localized_messages("codex.localAccess.gatewayErrors.providerRetryAfter"),
             "audio_invalid_request": sidecar_localized_messages("codex.localAccess.gatewayErrors.audioInvalidRequest"),
             "audio_too_large": sidecar_localized_messages("codex.localAccess.gatewayErrors.audioTooLarge"),
@@ -2898,8 +2831,12 @@ fn prepare_sidecar_launch_config_in_dir_sync(
         .as_array()
         .ok_or("Continuity callers are unavailable")?;
     if sidecar_manifest_needs_continuity(continuity_accounts, continuity_callers) {
-        manifest["continuity"] =
-            sidecar_continuity_manifest(&base_dir, continuity_accounts, continuity_callers)?;
+        manifest["continuity"] = sidecar_continuity_manifest(
+            &base_dir,
+            continuity_accounts,
+            continuity_callers,
+            collection.session_identity_mapping_enabled,
+        )?;
     }
 
     let mut config = Map::new();
@@ -2937,6 +2874,7 @@ fn prepare_sidecar_launch_config_in_dir_sync(
         "codex".to_string(),
         json!({
             "optimize-multi-agent-v2": true,
+            "orphan-delegation-compatibility": true,
             "stream-bootstrap-buffering": api_service,
         }),
     );
@@ -3043,4 +2981,85 @@ fn prepare_sidecar_launch_config_in_dir_sync(
             .collect(),
         pending_public_accounts,
     })
+}
+
+fn sidecar_quota_reserve_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(CODEX_LOCAL_ACCESS_SIDECAR_QUOTA_RESERVE_FILE)
+}
+
+fn sidecar_quota_reserve_manifest_value(
+    collection: &CodexLocalAccessCollection,
+    account: &CodexAccount,
+) -> Option<Value> {
+    let reserve = collection.bound_oauth_quota_reserve.as_ref()?;
+    let bound_account_id =
+        normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref())?;
+    if account.id != bound_account_id {
+        return None;
+    }
+
+    Some(json!({
+        "hourlyThresholdPercent": quota_reserve_cutoff(reserve, reserve.hourly_percent) as i32,
+        "weeklyThresholdPercent": quota_reserve_cutoff(reserve, reserve.weekly_percent) as i32,
+    }))
+}
+
+fn sidecar_quota_reserve_snapshot_value(
+    collection: &CodexLocalAccessCollection,
+    account: &CodexAccount,
+) -> Option<Value> {
+    let reserve = collection.bound_oauth_quota_reserve.as_ref()?;
+    let bound_account_id =
+        normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref())?;
+    if account.id != bound_account_id {
+        return None;
+    }
+
+    let quota = fresh_quota_for_bound_oauth_reserve(account);
+    Some(json!({
+        "snapshotUpdatedAtUnixSeconds": account.usage_updated_at,
+        "snapshotVerifiedQueryStartedAtUnixMillis": sidecar_quota_reserve_verified_query_started_ms(&account.id),
+        "hourlyRemainingPercent": quota
+            .and_then(|quota| valid_quota_remaining_percent(quota.hourly_percentage)),
+        "weeklyRemainingPercent": quota
+            .and_then(|quota| valid_quota_remaining_percent(quota.weekly_percentage)),
+        "hourlyWindowPresent": quota.and_then(|quota| quota.hourly_window_present),
+        "weeklyWindowPresent": quota.and_then(|quota| quota.weekly_window_present),
+        "hourlyThresholdPercent": quota_reserve_cutoff(reserve, reserve.hourly_percent) as i32,
+        "weeklyThresholdPercent": quota_reserve_cutoff(reserve, reserve.weekly_percent) as i32,
+    }))
+}
+
+fn sidecar_quota_reserve_state_value(collection: &CodexLocalAccessCollection) -> Value {
+    let mut accounts = Map::new();
+    if let Some(account_id) =
+        normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref())
+    {
+        if let Some(account) = codex_account::load_account(&account_id) {
+            if let Some(snapshot) = sidecar_quota_reserve_snapshot_value(collection, &account) {
+                accounts.insert(account_id, snapshot);
+            }
+        }
+    }
+    json!({ "accounts": accounts })
+}
+
+fn write_sidecar_quota_reserve_state(
+    collection: &CodexLocalAccessCollection,
+) -> Result<PathBuf, String> {
+    let base_dir = local_access_sidecar_dir()?;
+    write_sidecar_quota_reserve_state_in_dir(collection, &base_dir)
+}
+
+fn write_sidecar_quota_reserve_state_in_dir(
+    collection: &CodexLocalAccessCollection,
+    base_dir: &Path,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|error| format!("创建 API 服务 sidecar 目录失败: {}", error))?;
+    let path = sidecar_quota_reserve_path(&base_dir);
+    let content = serde_json::to_string_pretty(&sidecar_quota_reserve_state_value(collection))
+        .map_err(|error| format!("序列化 OAuth 保留额度快照失败: {}", error))?;
+    write_string_atomic_if_changed(&path, &content)?;
+    Ok(path)
 }

@@ -1,3 +1,4 @@
+import type { CodexServiceModelScope } from "../../utils/codexModelRoutingValue";
 import { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus } from 'lucide-react';
@@ -28,11 +29,14 @@ type InstancesAppType =
   | 'trae_cn'
   | 'trae_solo_cn'
   | 'workbuddy'
-  | 'zcode';
+  | 'minimax_code'
+  | 'zcode'
+  | 't3code';
 
 interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   instanceStore: InstanceStoreState;
   accounts: TAccount[];
+  serviceModelScope?: CodexServiceModelScope;
   fetchAccounts: () => Promise<void>;
   renderAccountQuotaPreview: (account: TAccount) => ReactNode;
   renderAccountBadge?: (account: TAccount) => ReactNode;
@@ -53,11 +57,13 @@ interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   resolveStartSuccessMessage?: (instance: InstanceProfile) => string;
   isAccountAllowedForLaunchMode?: (account: TAccount, launchMode: InstanceLaunchMode) => boolean;
   toolbarExtraActions?: ReactNode;
+  onManageInstanceProviders?: (instance: InstanceProfile) => void;
 }
 
 export function PlatformInstancesContent<TAccount extends AccountLike>({
   instanceStore,
   accounts,
+  serviceModelScope,
   fetchAccounts,
   renderAccountQuotaPreview,
   renderAccountBadge,
@@ -75,6 +81,7 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
   resolveStartSuccessMessage,
   isAccountAllowedForLaunchMode,
   toolbarExtraActions,
+  onManageInstanceProviders,
 }: PlatformInstancesContentProps<TAccount>) {
   const { t } = useTranslation();
 
@@ -98,6 +105,7 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
       <InstancesManager<TAccount>
         instanceStore={instanceStore}
         accounts={accounts}
+        serviceModelScope={serviceModelScope}
         fetchAccounts={fetchAccounts}
         renderAccountQuotaPreview={renderAccountQuotaPreview}
         renderAccountBadge={renderAccountBadge}
@@ -110,6 +118,7 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
         resolveStartSuccessMessage={resolveStartSuccessMessage}
         isAccountAllowedForLaunchMode={isAccountAllowedForLaunchMode}
         toolbarExtraActions={toolbarExtraActions}
+        onManageInstanceProviders={onManageInstanceProviders}
       />
     </div>
   );

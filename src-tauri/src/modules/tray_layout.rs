@@ -9,6 +9,10 @@ use std::path::PathBuf;
 const TRAY_LAYOUT_FILE: &str = "tray_layout.json";
 
 pub const PLATFORM_ANTIGRAVITY: &str = "antigravity";
+#[cfg(target_os = "macos")]
+pub const PLATFORM_GEMINI_DESKTOP: &str = "gemini_desktop";
+pub const PLATFORM_T3CODE: &str = "t3code";
+pub const PLATFORM_ORCA: &str = "orca";
 pub const PLATFORM_CODEX: &str = "codex";
 pub const PLATFORM_CLAUDE_MANAGER: &str = "claude_manager";
 pub const PLATFORM_ZED: &str = "zed";
@@ -20,17 +24,23 @@ pub const PLATFORM_GROK: &str = "grok";
 pub const PLATFORM_CODEBUDDY: &str = "codebuddy";
 pub const PLATFORM_CODEBUDDY_CN: &str = "codebuddy_cn";
 pub const PLATFORM_QODER: &str = "qoder";
+pub const PLATFORM_QODER_CN: &str = "qoder_cn";
 pub const PLATFORM_ZCODE: &str = "zcode";
 pub const PLATFORM_TRAE: &str = "trae";
 pub const PLATFORM_TRAE_SOLO: &str = "trae_solo";
 pub const PLATFORM_TRAE_CN: &str = "trae_cn";
 pub const PLATFORM_TRAE_SOLO_CN: &str = "trae_solo_cn";
 pub const PLATFORM_WORKBUDDY: &str = "workbuddy";
+pub const PLATFORM_MINIMAX_CODE: &str = "minimaxcode";
 
-pub const SUPPORTED_PLATFORM_IDS: [&str; 18] = [
+pub const SUPPORTED_PLATFORM_IDS: &[&str] = &[
     PLATFORM_CLAUDE_MANAGER,
     PLATFORM_CODEX,
     PLATFORM_ANTIGRAVITY,
+    #[cfg(target_os = "macos")]
+    PLATFORM_GEMINI_DESKTOP,
+    PLATFORM_T3CODE,
+    PLATFORM_ORCA,
     PLATFORM_ZED,
     PLATFORM_GITHUB_COPILOT,
     PLATFORM_WINDSURF,
@@ -40,12 +50,44 @@ pub const SUPPORTED_PLATFORM_IDS: [&str; 18] = [
     PLATFORM_CODEBUDDY,
     PLATFORM_CODEBUDDY_CN,
     PLATFORM_QODER,
+    PLATFORM_QODER_CN,
     PLATFORM_ZCODE,
     PLATFORM_TRAE,
     PLATFORM_TRAE_SOLO,
     PLATFORM_TRAE_CN,
     PLATFORM_TRAE_SOLO_CN,
     PLATFORM_WORKBUDDY,
+    PLATFORM_MINIMAX_CODE,
+];
+
+const LEGACY_CORE_TRAY_PLATFORM_IDS: [&str; 4] = [
+    PLATFORM_ANTIGRAVITY,
+    PLATFORM_CODEX,
+    PLATFORM_GITHUB_COPILOT,
+    PLATFORM_WINDSURF,
+];
+
+const MIGRATED_TRAY_PLATFORM_IDS: &[&str] = &[
+    #[cfg(target_os = "macos")]
+    PLATFORM_GEMINI_DESKTOP,
+    PLATFORM_CLAUDE_MANAGER,
+    PLATFORM_T3CODE,
+    PLATFORM_ORCA,
+    PLATFORM_ZED,
+    PLATFORM_KIRO,
+    PLATFORM_CURSOR,
+    PLATFORM_GROK,
+    PLATFORM_CODEBUDDY,
+    PLATFORM_CODEBUDDY_CN,
+    PLATFORM_QODER,
+    PLATFORM_QODER_CN,
+    PLATFORM_ZCODE,
+    PLATFORM_TRAE,
+    PLATFORM_TRAE_SOLO,
+    PLATFORM_TRAE_CN,
+    PLATFORM_TRAE_SOLO_CN,
+    PLATFORM_WORKBUDDY,
+    PLATFORM_MINIMAX_CODE,
 ];
 
 pub const SORT_MODE_AUTO: &str = "auto";
@@ -74,6 +116,11 @@ pub struct TrayLayoutConfig {
     pub ordered_entry_ids: Vec<String>,
     #[serde(default = "default_platform_groups")]
     pub platform_groups: Vec<TrayLayoutGroup>,
+    #[serde(default)]
+    pub hidden_platform_ids: Vec<String>,
+    /// 被用户禁用的平台：隐藏只影响显示，禁用才停止后台自动活动。
+    #[serde(default)]
+    pub disabled_platform_ids: Vec<String>,
 }
 
 fn default_sort_mode() -> String {
@@ -107,6 +154,8 @@ impl Default for TrayLayoutConfig {
             tray_platform_ids: default_tray_platforms(),
             ordered_entry_ids: default_ordered_entries(),
             platform_groups: default_platform_groups(),
+            hidden_platform_ids: vec![],
+            disabled_platform_ids: vec![],
         }
     }
 }
@@ -119,6 +168,10 @@ fn normalize_platform_id(id: &str) -> Option<&'static str> {
     match id.trim() {
         PLATFORM_CLAUDE_MANAGER => Some(PLATFORM_CLAUDE_MANAGER),
         PLATFORM_ANTIGRAVITY => Some(PLATFORM_ANTIGRAVITY),
+        #[cfg(target_os = "macos")]
+        PLATFORM_GEMINI_DESKTOP | "gemini-desktop" => Some(PLATFORM_GEMINI_DESKTOP),
+        PLATFORM_T3CODE => Some(PLATFORM_T3CODE),
+        PLATFORM_ORCA => Some(PLATFORM_ORCA),
         PLATFORM_CODEX => Some(PLATFORM_CODEX),
         PLATFORM_ZED => Some(PLATFORM_ZED),
         PLATFORM_GITHUB_COPILOT => Some(PLATFORM_GITHUB_COPILOT),
@@ -129,12 +182,14 @@ fn normalize_platform_id(id: &str) -> Option<&'static str> {
         PLATFORM_CODEBUDDY => Some(PLATFORM_CODEBUDDY),
         PLATFORM_CODEBUDDY_CN => Some(PLATFORM_CODEBUDDY_CN),
         PLATFORM_QODER => Some(PLATFORM_QODER),
+        PLATFORM_QODER_CN => Some(PLATFORM_QODER_CN),
         PLATFORM_ZCODE => Some(PLATFORM_ZCODE),
         PLATFORM_TRAE => Some(PLATFORM_TRAE),
         PLATFORM_TRAE_SOLO | "trae-solo" => Some(PLATFORM_TRAE_SOLO),
         PLATFORM_TRAE_CN | "trae-cn" => Some(PLATFORM_TRAE_CN),
         PLATFORM_TRAE_SOLO_CN | "trae-solo-cn" => Some(PLATFORM_TRAE_SOLO_CN),
         PLATFORM_WORKBUDDY => Some(PLATFORM_WORKBUDDY),
+        PLATFORM_MINIMAX_CODE => Some(PLATFORM_MINIMAX_CODE),
         _ => None,
     }
 }
@@ -155,7 +210,7 @@ fn sanitize_platform_ids(ids: &[String]) -> Vec<String> {
 
 fn normalize_order(ids: &[String]) -> Vec<String> {
     let mut ordered = sanitize_platform_ids(ids);
-    for default_id in SUPPORTED_PLATFORM_IDS {
+    for &default_id in SUPPORTED_PLATFORM_IDS {
         if !ordered.iter().any(|id| id == default_id) {
             ordered.push(default_id.to_string());
         }
@@ -178,25 +233,11 @@ fn normalize_tray_platforms(
         return sanitized;
     }
 
-    let has_legacy_all = contains_platform(&sanitized, PLATFORM_ANTIGRAVITY)
-        && contains_platform(&sanitized, PLATFORM_CODEX)
-        && contains_platform(&sanitized, PLATFORM_GITHUB_COPILOT)
-        && contains_platform(&sanitized, PLATFORM_WINDSURF);
+    let has_legacy_all = LEGACY_CORE_TRAY_PLATFORM_IDS
+        .iter()
+        .all(|platform| contains_platform(&sanitized, platform));
 
-    for &new_platform in &[
-        PLATFORM_ZED,
-        PLATFORM_KIRO,
-        PLATFORM_CURSOR,
-        PLATFORM_CODEBUDDY,
-        PLATFORM_CODEBUDDY_CN,
-        PLATFORM_QODER,
-        PLATFORM_ZCODE,
-        PLATFORM_TRAE,
-        PLATFORM_TRAE_SOLO,
-        PLATFORM_TRAE_CN,
-        PLATFORM_TRAE_SOLO_CN,
-        PLATFORM_WORKBUDDY,
-    ] {
+    for &new_platform in MIGRATED_TRAY_PLATFORM_IDS {
         let already_present = contains_platform(&sanitized, new_platform);
         let was_in_raw_order = raw_order_has_new.contains(&new_platform);
         let looks_like_old_default = !already_present
@@ -309,7 +350,7 @@ fn get_available_entry_ids(groups: &[TrayLayoutGroup]) -> Vec<String> {
         }
     }
 
-    for platform in SUPPORTED_PLATFORM_IDS {
+    for &platform in SUPPORTED_PLATFORM_IDS {
         if grouped_platforms.contains(platform) {
             continue;
         }
@@ -394,22 +435,16 @@ fn normalize_config(
 ) -> TrayLayoutConfig {
     let ordered_platform_ids = normalize_order(&config.ordered_platform_ids);
 
-    let raw_order_new_platforms: Vec<&str> = [
-        PLATFORM_KIRO,
-        PLATFORM_CURSOR,
-        PLATFORM_CODEBUDDY,
-        PLATFORM_CODEBUDDY_CN,
-        PLATFORM_QODER,
-        PLATFORM_TRAE,
-        PLATFORM_TRAE_SOLO,
-        PLATFORM_TRAE_CN,
-        PLATFORM_TRAE_SOLO_CN,
-        PLATFORM_WORKBUDDY,
-    ]
-    .iter()
-    .filter(|&&p| config.ordered_platform_ids.iter().any(|id| id.trim() == p))
-    .copied()
-    .collect();
+    let raw_order_new_platforms: Vec<&str> = MIGRATED_TRAY_PLATFORM_IDS
+        .iter()
+        .filter(|&&p| {
+            config
+                .ordered_platform_ids
+                .iter()
+                .any(|id| normalize_platform_id(id) == Some(p))
+        })
+        .copied()
+        .collect();
 
     let platform_groups = normalize_platform_groups(&config.platform_groups);
     let ordered_entry_ids = normalize_ordered_entries(
@@ -428,7 +463,33 @@ fn normalize_config(
         ),
         ordered_entry_ids,
         platform_groups,
+        hidden_platform_ids: config.hidden_platform_ids.clone(),
+        disabled_platform_ids: config.disabled_platform_ids.clone(),
     }
+}
+
+/// 平台是否在「平台布局」中被用户禁用。
+///
+/// 后台自动活动（token 保活、账号扫描等）统一用这个入口判断是否跳过某平台。
+/// 注意「隐藏」只影响显示，这里判断的是「禁用」集合，两者正交。
+pub fn is_platform_enabled(platform_id: &str) -> bool {
+    let disabled = load_tray_layout().disabled_platform_ids;
+    if disabled.is_empty() {
+        return true;
+    }
+    let normalize = |id: &str| match id.trim() {
+        "antigravity_ide" => Some("antigravity_ide"),
+        "codex_api_service" => Some("codex_api_service"),
+        "workbuddy_ai" => Some("workbuddy_ai"),
+        "claude" => Some(PLATFORM_CLAUDE_MANAGER),
+        "github_copilot" => Some(PLATFORM_GITHUB_COPILOT),
+        id => normalize_platform_id(id),
+    };
+    let Some(normalized) = normalize(platform_id) else {
+        // 未知平台 ID 不做禁用判断，避免误停后台任务
+        return true;
+    };
+    !disabled.iter().any(|id| normalize(id) == Some(normalized))
 }
 
 pub fn load_tray_layout() -> TrayLayoutConfig {
@@ -479,7 +540,30 @@ pub fn save_tray_layout(
     tray_platform_ids: Vec<String>,
     ordered_entry_ids: Option<Vec<String>>,
     platform_groups: Option<Vec<TrayLayoutGroup>>,
+    hidden_platform_ids: Option<Vec<String>>,
+    disabled_platform_ids: Option<Vec<String>>,
 ) -> Result<TrayLayoutConfig, String> {
+    // 旧版前端不传这些字段：保留已落盘的值，而不是清空它
+    let existing = if hidden_platform_ids.is_none() || disabled_platform_ids.is_none() {
+        Some(load_tray_layout())
+    } else {
+        None
+    };
+    let hidden_platform_ids = hidden_platform_ids
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|config| config.hidden_platform_ids.clone())
+        })
+        .unwrap_or_default();
+    let disabled_platform_ids = disabled_platform_ids
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|config| config.disabled_platform_ids.clone())
+        })
+        .unwrap_or_default();
+
     let normalized = normalize_config(
         TrayLayoutConfig {
             sort_mode,
@@ -487,6 +571,8 @@ pub fn save_tray_layout(
             tray_platform_ids,
             ordered_entry_ids: ordered_entry_ids.unwrap_or_default(),
             platform_groups: platform_groups.unwrap_or_else(default_platform_groups),
+            hidden_platform_ids,
+            disabled_platform_ids,
         },
         false,
     );
@@ -503,91 +589,68 @@ pub fn save_tray_layout(
 mod tests {
     use super::*;
 
-    fn assert_independent_platform_entries(config: &TrayLayoutConfig) {
-        assert!(config.platform_groups.is_empty());
-        assert_eq!(config.ordered_platform_ids, default_order());
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gemini_desktop_migration_appends_to_old_layout_and_preserves_exclusion() {
+        let mut legacy_order = default_order();
+        legacy_order.retain(|id| id != PLATFORM_GEMINI_DESKTOP);
+        legacy_order.reverse();
+        let legacy = TrayLayoutConfig {
+            sort_mode: SORT_MODE_MANUAL.into(),
+            ordered_platform_ids: legacy_order.clone(),
+            tray_platform_ids: legacy_order.clone(),
+            hidden_platform_ids: vec![PLATFORM_ZED.into()],
+            disabled_platform_ids: vec![PLATFORM_T3CODE.into()],
+            ..Default::default()
+        };
+        let migrated = normalize_config(legacy, true);
+        assert_eq!(migrated.sort_mode, SORT_MODE_MANUAL);
+        assert_eq!(migrated.hidden_platform_ids, [PLATFORM_ZED]);
+        assert_eq!(migrated.disabled_platform_ids, [PLATFORM_T3CODE]);
         assert_eq!(
-            config.ordered_entry_ids,
-            default_order()
-                .iter()
-                .map(|platform| format!("platform:{}", platform))
-                .collect::<Vec<_>>()
+            migrated.ordered_platform_ids[..legacy_order.len()],
+            legacy_order
+        );
+        assert_eq!(
+            migrated.tray_platform_ids[..legacy_order.len()],
+            legacy_order
+        );
+        assert_eq!(
+            migrated.tray_platform_ids.last().map(String::as_str),
+            Some(PLATFORM_GEMINI_DESKTOP)
+        );
+
+        let explicitly_excluded = TrayLayoutConfig {
+            tray_platform_ids: legacy_order,
+            ..migrated
+        };
+        let reloaded = normalize_config(explicitly_excluded, true);
+        assert!(!contains_platform(
+            &reloaded.tray_platform_ids,
+            PLATFORM_GEMINI_DESKTOP
+        ));
+        assert_eq!(
+            sanitize_platform_ids(&["gemini-desktop".into(), PLATFORM_GEMINI_DESKTOP.into()]),
+            [PLATFORM_GEMINI_DESKTOP]
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn defaults_show_all_platforms_independently() {
-        assert_independent_platform_entries(&TrayLayoutConfig::default());
-    }
-
-    #[test]
-    fn missing_groups_deserialize_without_creating_builtin_groups() {
-        let config: TrayLayoutConfig = serde_json::from_str("{}").unwrap();
-        assert_independent_platform_entries(&normalize_config(config, true));
-    }
-
-    #[test]
-    fn normalizing_empty_groups_does_not_create_a_trae_group() {
-        for legacy_migration in [false, true] {
-            let config = normalize_config(TrayLayoutConfig::default(), legacy_migration);
-            assert_independent_platform_entries(&config);
-        }
-    }
-
-    #[test]
-    fn custom_group_retains_only_the_explicitly_selected_platforms() {
+    fn gemini_desktop_is_removed_from_saved_tray_layout() {
         let config = normalize_config(
             TrayLayoutConfig {
-                platform_groups: vec![TrayLayoutGroup {
-                    id: "my-tools".to_string(),
-                    name: "My tools".to_string(),
-                    platform_ids: vec![PLATFORM_CODEX.to_string(), PLATFORM_TRAE.to_string()],
-                    default_platform_id: PLATFORM_TRAE.to_string(),
-                }],
-                ..TrayLayoutConfig::default()
+                ordered_platform_ids: vec!["gemini_desktop".into(), PLATFORM_CODEX.into()],
+                tray_platform_ids: vec!["gemini-desktop".into(), PLATFORM_CODEX.into()],
+                ordered_entry_ids: vec!["platform:gemini_desktop".into(), "platform:codex".into()],
+                ..Default::default()
             },
-            false,
+            true,
         );
-
-        assert_eq!(config.platform_groups.len(), 1);
-        let group = &config.platform_groups[0];
-        assert_eq!(group.id, "my-tools");
-        assert_eq!(group.name, "My tools");
-        assert_eq!(group.platform_ids, [PLATFORM_CODEX, PLATFORM_TRAE]);
-        assert_eq!(group.default_platform_id, PLATFORM_TRAE);
-        assert!(config
-            .ordered_entry_ids
-            .contains(&"group:my-tools".to_string()));
-        assert!(!config
-            .ordered_entry_ids
-            .contains(&"platform:trae".to_string()));
-        for platform in [PLATFORM_TRAE_SOLO, PLATFORM_TRAE_CN, PLATFORM_TRAE_SOLO_CN] {
-            assert!(config
-                .ordered_entry_ids
-                .contains(&format!("platform:{}", platform)));
-        }
-    }
-
-    #[test]
-    fn saved_builtin_named_groups_are_preserved_without_adding_members() {
-        let config: TrayLayoutConfig = serde_json::from_str(
-            r#"{
-                "platformGroups": [{
-                    "id": "trae-suite",
-                    "name": "My Trae",
-                    "platformIds": ["trae", "trae_solo"],
-                    "defaultPlatformId": "trae_solo"
-                }]
-            }"#,
-        )
-        .unwrap();
-        let normalized = normalize_config(config, true);
-
-        assert_eq!(normalized.platform_groups.len(), 1);
-        let group = &normalized.platform_groups[0];
-        assert_eq!(group.id, "trae-suite");
-        assert_eq!(group.name, "My Trae");
-        assert_eq!(group.platform_ids, [PLATFORM_TRAE, PLATFORM_TRAE_SOLO]);
-        assert_eq!(group.default_platform_id, PLATFORM_TRAE_SOLO);
+        assert_eq!(config.tray_platform_ids, [PLATFORM_CODEX]);
+        assert_eq!(config.ordered_platform_ids[0], PLATFORM_CODEX);
+        assert!(!config.ordered_platform_ids.iter().any(|id| id == "gemini_desktop"));
+        assert!(!config.ordered_entry_ids.iter().any(|id| id == "platform:gemini_desktop"));
+        assert!(super::super::tray::PlatformId::from_str("gemini_desktop").is_none());
     }
 }

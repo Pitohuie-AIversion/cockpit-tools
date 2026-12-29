@@ -1,9 +1,10 @@
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
+#[cfg(feature = "desktop")]
 use tauri::Emitter;
 
 use crate::models::codebuddy::{
@@ -44,7 +45,8 @@ fn get_accounts_index_path() -> Result<PathBuf, String> {
 }
 
 pub fn accounts_index_path_string() -> Result<String, String> {
-    Ok(get_accounts_index_path()?.to_string_lossy().to_string())
+    Ok(crate::modules::provider_account_index::storage_path::<CodebuddyAccountIndex>(&get_accounts_index_path()?)?
+        .to_string_lossy().into_owned())
 }
 
 fn normalize_account_id(account_id: &str) -> Result<String, String> {
@@ -74,15 +76,12 @@ pub fn load_account(account_id: &str) -> Option<CodebuddyAccount> {
     if !account_path.exists() {
         return None;
     }
-    let content = fs::read_to_string(&account_path).ok()?;
-    crate::modules::atomic_write::parse_json_with_auto_restore(&account_path, &content).ok()
+    crate::modules::secure_account_storage::read_account_file(&account_path).ok()
 }
 
 fn save_account_file(account: &CodebuddyAccount) -> Result<(), String> {
     let path = resolve_account_file_path(account.id.as_str())?;
-    let content =
-        serde_json::to_string_pretty(account).map_err(|e| format!("序列化账号失败: {}", e))?;
-    crate::modules::atomic_write::write_string_atomic(&path, &content)
+    crate::modules::secure_account_storage::write_account_file(&path, "codebuddy", account)
         .map_err(|e| format!("保存账号失败: {}", e))
 }
 
@@ -94,100 +93,20 @@ fn delete_account_file(account_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn load_account_index() -> CodebuddyAccountIndex {
-    let path = match get_accounts_index_path() {
-        Ok(p) => p,
-        Err(_) => return CodebuddyAccountIndex::new(),
-    };
-    if !path.exists() {
-        return repair_account_index_from_details("索引文件不存在")
-            .unwrap_or_else(CodebuddyAccountIndex::new);
-    }
-    match fs::read_to_string(&path) {
-        Ok(content) if content.trim().is_empty() => {
-            repair_account_index_from_details("索引文件为空")
-                .unwrap_or_else(CodebuddyAccountIndex::new)
-        }
-        Ok(content) => match crate::modules::atomic_write::parse_json_with_auto_restore::<
-            CodebuddyAccountIndex,
-        >(&path, &content)
-        {
-            Ok(index) if !index.accounts.is_empty() => index,
-            Ok(_) => repair_account_index_from_details("索引账号列表为空")
-                .unwrap_or_else(CodebuddyAccountIndex::new),
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[CodeBuddy Account] 账号索引解析失败，尝试按详情文件自动修复: path={}, error={}",
-                    path.display(),
-                    err
-                ));
-                repair_account_index_from_details("索引文件损坏")
-                    .unwrap_or_else(CodebuddyAccountIndex::new)
-            }
-        },
-        Err(_) => CodebuddyAccountIndex::new(),
-    }
-}
-
 fn load_account_index_checked() -> Result<CodebuddyAccountIndex, String> {
-    let path = get_accounts_index_path()?;
-    if !path.exists() {
-        if let Some(index) = repair_account_index_from_details("索引文件不存在") {
-            return Ok(index);
-        }
-        return Ok(CodebuddyAccountIndex::new());
-    }
-
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) => {
-            if let Some(index) = repair_account_index_from_details("索引文件读取失败") {
-                return Ok(index);
-            }
-            return Err(format!("读取账号索引失败: {}", err));
-        }
-    };
-
-    if content.trim().is_empty() {
-        if let Some(index) = repair_account_index_from_details("索引文件为空") {
-            return Ok(index);
-        }
-        return Ok(CodebuddyAccountIndex::new());
-    }
-
-    match crate::modules::atomic_write::parse_json_with_auto_restore::<CodebuddyAccountIndex>(
-        &path, &content,
-    ) {
-        Ok(index) if !index.accounts.is_empty() => Ok(index),
-        Ok(index) => {
-            if let Some(repaired) = repair_account_index_from_details("索引账号列表为空") {
-                return Ok(repaired);
-            }
-            Ok(index)
-        }
-        Err(err) => {
-            if let Some(index) = repair_account_index_from_details("索引文件损坏") {
-                return Ok(index);
-            }
-            Err(crate::error::file_corrupted_error(
-                ACCOUNTS_INDEX_FILE,
-                &path.to_string_lossy(),
-                &err.to_string(),
-            ))
-        }
-    }
+    crate::modules::provider_account_index::checked(
+        &get_accounts_index_path()?,
+        crate::modules::account::schedule_index_store,
+        repair_account_index_from_details,
+        |index| index.accounts.is_empty(),
+    )
 }
 
 fn save_account_index(index: &CodebuddyAccountIndex) -> Result<(), String> {
-    let path = get_accounts_index_path()?;
-    let content =
-        serde_json::to_string_pretty(index).map_err(|e| format!("序列化账号索引失败: {}", e))?;
-    crate::modules::atomic_write::write_string_atomic(&path, &content)
-        .map_err(|e| format!("写入账号索引失败: {}", e))
+    crate::modules::provider_account_index::save(&get_accounts_index_path()?, index)
 }
 
 fn repair_account_index_from_details(reason: &str) -> Option<CodebuddyAccountIndex> {
-    let index_path = get_accounts_index_path().ok()?;
     let accounts_dir = get_accounts_dir().ok()?;
     let mut accounts = crate::modules::account_index_repair::load_accounts_from_details(
         &accounts_dir,
@@ -209,56 +128,25 @@ fn repair_account_index_from_details(reason: &str) -> Option<CodebuddyAccountInd
     let mut index = CodebuddyAccountIndex::new();
     index.accounts = accounts.iter().map(|account| account.summary()).collect();
 
-    let backup_path = crate::modules::account_index_repair::backup_existing_index(&index_path)
-        .unwrap_or_else(|err| {
-            logger::log_warn(&format!(
-                "[CodeBuddy Account] 自动修复前备份索引失败，继续尝试重建: path={}, error={}",
-                index_path.display(),
-                err
-            ));
-            None
-        });
-
-    if let Err(err) = save_account_index(&index) {
-        logger::log_warn(&format!(
-            "[CodeBuddy Account] 自动修复索引保存失败，将以内存结果继续运行: reason={}, recovered_accounts={}, error={}",
-            reason,
-            index.accounts.len(),
-            err
-        ));
-    }
-
     logger::log_warn(&format!(
-        "[CodeBuddy Account] 检测到账号索引异常，已根据详情文件自动重建: reason={}, recovered_accounts={}, backup_path={}",
-        reason,
-        index.accounts.len(),
-        backup_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "-".to_string())
+        "账号索引不可用，使用详情恢复列表: reason={reason}, accounts={}",
+        index.accounts.len()
     ));
-
     Some(index)
 }
 
-fn refresh_summary(index: &mut CodebuddyAccountIndex, account: &CodebuddyAccount) {
-    if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
-        *summary = account.summary();
-        return;
-    }
-    index.accounts.push(account.summary());
+fn index_store() -> Result<
+    crate::modules::antigravity_account_index_store::IndexStore<CodebuddyAccountIndex>,
+    String,
+> {
+    crate::modules::provider_account_index::store(&get_accounts_index_path()?)
 }
 
-fn upsert_account_record(account: CodebuddyAccount) -> Result<CodebuddyAccount, String> {
-    let _lock = CODEBUDDY_ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|_| "获取 CodeBuddy 账号锁失败".to_string())?;
-    let mut index = load_account_index();
-    save_account_file(&account)?;
-    refresh_summary(&mut index, &account);
-    save_account_index(&index)?;
-    Ok(account)
-}
+crate::modules::provider_identity::account_writes!(
+    CodebuddyAccountIndex,
+    CodebuddyAccount,
+    CODEBUDDY_ACCOUNT_INDEX_LOCK
+);
 
 fn normalize_non_empty(value: Option<&str>) -> Option<String> {
     value.and_then(|raw| {
@@ -286,249 +174,24 @@ fn normalize_email_identity(value: Option<&str>) -> Option<String> {
     })
 }
 
-fn account_matches_payload_identity(
-    existing_uid: Option<&String>,
-    existing_email: Option<&String>,
-    incoming_uid: Option<&String>,
-    incoming_email: Option<&String>,
-) -> bool {
-    if let (Some(existing), Some(incoming)) = (existing_uid, incoming_uid) {
-        if existing == incoming {
-            return true;
-        }
-    }
-    if let (Some(existing), Some(incoming)) = (existing_email, incoming_email) {
-        if existing == incoming {
-            if let (Some(eu), Some(iu)) = (existing_uid, incoming_uid) {
-                if eu != iu {
-                    return false;
-                }
-            }
-            return true;
-        }
-    }
-    false
-}
-
-fn accounts_are_duplicates(left: &CodebuddyAccount, right: &CodebuddyAccount) -> bool {
-    let left_uid = normalize_identity(left.uid.as_deref());
-    let right_uid = normalize_identity(right.uid.as_deref());
-    let left_email = normalize_email_identity(Some(left.email.as_str()));
-    let right_email = normalize_email_identity(Some(right.email.as_str()));
-
-    let uid_conflict = matches!(
-        (left_uid.as_ref(), right_uid.as_ref()),
-        (Some(l), Some(r)) if l != r
-    );
-    let email_conflict = matches!(
-        (left_email.as_ref(), right_email.as_ref()),
-        (Some(l), Some(r)) if l != r
-    );
-    if uid_conflict || email_conflict {
-        return false;
-    }
-
-    let uid_match = matches!(
-        (left_uid.as_ref(), right_uid.as_ref()),
-        (Some(l), Some(r)) if l == r
-    );
-    let email_match = matches!(
-        (left_email.as_ref(), right_email.as_ref()),
-        (Some(l), Some(r)) if l == r
-    );
-
-    uid_match || email_match
-}
-
-fn merge_string_list(
-    primary: Option<Vec<String>>,
-    secondary: Option<Vec<String>>,
-) -> Option<Vec<String>> {
-    let mut merged = Vec::new();
-    let mut seen = HashSet::new();
-    for source in [primary, secondary] {
-        if let Some(values) = source {
-            for value in values {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let key = trimmed.to_lowercase();
-                if seen.insert(key) {
-                    merged.push(trimmed.to_string());
-                }
-            }
-        }
-    }
-    if merged.is_empty() {
-        None
-    } else {
-        Some(merged)
-    }
-}
-
-fn fill_if_none<T: Clone>(target: &mut Option<T>, source: &Option<T>) {
-    if target.is_none() {
-        *target = source.clone();
-    }
-}
-
-fn merge_duplicate_account(primary: &mut CodebuddyAccount, dup: &CodebuddyAccount) {
-    if primary.email.trim().is_empty() && !dup.email.trim().is_empty() {
-        primary.email = dup.email.clone();
-    }
-    if primary.access_token.trim().is_empty() && !dup.access_token.trim().is_empty() {
-        primary.access_token = dup.access_token.clone();
-    }
-    fill_if_none(&mut primary.uid, &dup.uid);
-    fill_if_none(&mut primary.nickname, &dup.nickname);
-    fill_if_none(&mut primary.enterprise_id, &dup.enterprise_id);
-    fill_if_none(&mut primary.enterprise_name, &dup.enterprise_name);
-    fill_if_none(&mut primary.refresh_token, &dup.refresh_token);
-    fill_if_none(&mut primary.token_type, &dup.token_type);
-    fill_if_none(&mut primary.expires_at, &dup.expires_at);
-    fill_if_none(&mut primary.domain, &dup.domain);
-    fill_if_none(&mut primary.plan_type, &dup.plan_type);
-    fill_if_none(&mut primary.dosage_notify_code, &dup.dosage_notify_code);
-    fill_if_none(&mut primary.payment_type, &dup.payment_type);
-    fill_if_none(&mut primary.quota_raw, &dup.quota_raw);
-    fill_if_none(&mut primary.auth_raw, &dup.auth_raw);
-    fill_if_none(&mut primary.profile_raw, &dup.profile_raw);
-    fill_if_none(&mut primary.usage_raw, &dup.usage_raw);
-    fill_if_none(&mut primary.status, &dup.status);
-    fill_if_none(
-        &mut primary.quota_query_last_error,
-        &dup.quota_query_last_error,
-    );
-    fill_if_none(
-        &mut primary.quota_query_last_error_at,
-        &dup.quota_query_last_error_at,
-    );
-    primary.tags = merge_string_list(primary.tags.clone(), dup.tags.clone());
-    primary.created_at = primary.created_at.min(dup.created_at);
-    primary.last_used = primary.last_used.max(dup.last_used);
-}
-
-fn choose_primary_account_index(group: &[usize], accounts: &[CodebuddyAccount]) -> usize {
-    group
-        .iter()
-        .copied()
-        .max_by(|l, r| {
-            accounts[*l]
-                .last_used
-                .cmp(&accounts[*r].last_used)
-                .then_with(|| accounts[*r].created_at.cmp(&accounts[*l].created_at))
-        })
-        .unwrap_or(group[0])
-}
-
-fn normalize_account_index(index: &mut CodebuddyAccountIndex) -> Vec<CodebuddyAccount> {
-    let mut loaded = Vec::new();
-    let mut seen = HashSet::new();
-    for summary in &index.accounts {
-        if !seen.insert(summary.id.clone()) {
-            continue;
-        }
-        if let Some(account) = load_account(&summary.id) {
-            loaded.push(account);
-        }
-    }
-    if loaded.len() <= 1 {
-        index.accounts = loaded.iter().map(|a| a.summary()).collect();
-        return loaded;
-    }
-
-    let mut parents: Vec<usize> = (0..loaded.len()).collect();
-    fn find(parents: &mut [usize], idx: usize) -> usize {
-        let p = parents[idx];
-        if p == idx {
-            return idx;
-        }
-        let root = find(parents, p);
-        parents[idx] = root;
-        root
-    }
-    fn union(parents: &mut [usize], l: usize, r: usize) {
-        let lr = find(parents, l);
-        let rr = find(parents, r);
-        if lr != rr {
-            parents[rr] = lr;
-        }
-    }
-
-    let total = loaded.len();
-    for l in 0..total {
-        for r in (l + 1)..total {
-            if accounts_are_duplicates(&loaded[l], &loaded[r]) {
-                union(&mut parents, l, r);
-            }
-        }
-    }
-
-    let mut grouped: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..total {
-        let root = find(&mut parents, idx);
-        grouped.entry(root).or_default().push(idx);
-    }
-
-    let mut processed = HashSet::new();
-    let mut normalized = Vec::new();
-    let mut removed_ids = Vec::new();
-    for idx in 0..total {
-        let root = find(&mut parents, idx);
-        if !processed.insert(root) {
-            continue;
-        }
-        let Some(group) = grouped.get(&root) else {
-            continue;
-        };
-        if group.len() == 1 {
-            normalized.push(loaded[group[0]].clone());
-            continue;
-        }
-        let primary_idx = choose_primary_account_index(group, &loaded);
-        let mut primary = loaded[primary_idx].clone();
-        for member in group {
-            if *member == primary_idx {
-                continue;
-            }
-            merge_duplicate_account(&mut primary, &loaded[*member]);
-            removed_ids.push(loaded[*member].id.clone());
-        }
-        normalized.push(primary);
-    }
-
-    if !removed_ids.is_empty() {
-        for acc in &normalized {
-            let _ = save_account_file(acc);
-        }
-        for id in &removed_ids {
-            let _ = delete_account_file(id);
-        }
-        logger::log_warn(&format!(
-            "[CodeBuddy Account] 检测到重复账号并已合并: removed_ids={}",
-            removed_ids.join(",")
-        ));
-    }
-
-    index.accounts = normalized.iter().map(|a| a.summary()).collect();
-    normalized
-}
-
 pub fn list_accounts() -> Vec<CodebuddyAccount> {
-    let mut index = load_account_index();
-    let accounts = normalize_account_index(&mut index);
-    if let Err(err) = save_account_index(&index) {
-        logger::log_warn(&format!("[CodeBuddy Account] 保存账号索引失败: {}", err));
-    }
-    accounts
+    list_accounts_checked().unwrap_or_else(|error| {
+        logger::log_warn(&format!("[CodeBuddy Account] {error}"));
+        Vec::new()
+    })
 }
 
 pub fn list_accounts_checked() -> Result<Vec<CodebuddyAccount>, String> {
-    let mut index = load_account_index_checked()?;
-    let accounts = normalize_account_index(&mut index);
-    if let Err(err) = save_account_index(&index) {
-        logger::log_warn(&format!("[CodeBuddy Account] 保存账号索引失败: {}", err));
+    let index = load_account_index_checked()?;
+    let accounts = crate::modules::provider_account_index::load_indexed_details(
+        index.accounts.iter().map(|summary| summary.id.as_str()),
+        load_account,
+    )
+    .0;
+    if !index.accounts.is_empty() && accounts.is_empty() {
+        return Err(
+            "CodeBuddy 账号索引中存在账号，但详情文件均无法读取；已保留原索引。".to_string(),
+        );
     }
     Ok(accounts)
 }
@@ -538,9 +201,17 @@ fn apply_payload(account: &mut CodebuddyAccount, payload: CodebuddyOAuthComplete
     if !incoming_email.is_empty() {
         account.email = incoming_email;
     }
-    account.uid = payload.uid;
+    if payload
+        .uid
+        .as_deref()
+        .is_some_and(|uid| !uid.trim().is_empty())
+    {
+        account.uid = payload.uid;
+    }
     account.nickname = payload.nickname;
-    account.enterprise_id = payload.enterprise_id;
+    if payload.enterprise_id.is_some() {
+        account.enterprise_id = payload.enterprise_id;
+    }
     account.enterprise_name = payload.enterprise_name;
     account.access_token = payload.access_token;
     account.refresh_token = payload.refresh_token;
@@ -582,36 +253,40 @@ pub fn upsert_account(payload: CodebuddyOAuthCompletePayload) -> Result<Codebudd
         .lock()
         .map_err(|_| "获取 CodeBuddy 账号锁失败".to_string())?;
     let now = now_ts();
-    let mut index = load_account_index();
+    let _writer = index_store()?.lock_writes()?;
 
     let incoming_uid = normalize_identity(payload.uid.as_deref());
     let incoming_email = normalize_email_identity(Some(payload.email.as_str()));
 
-    let identity_seed = incoming_uid
-        .clone()
-        .or_else(|| incoming_email.clone())
-        .unwrap_or_else(|| "codebuddy_user".to_string())
-        .to_lowercase();
-    let generated_id = format!("codebuddy_{:x}", md5::compute(identity_seed.as_bytes()));
-
-    let account_id = index
-        .accounts
-        .iter()
-        .filter_map(|item| load_account(&item.id))
-        .find(|account| {
-            let existing_uid = normalize_identity(account.uid.as_deref());
-            let existing_email = normalize_email_identity(Some(account.email.as_str()));
-            account_matches_payload_identity(
-                existing_uid.as_ref(),
-                existing_email.as_ref(),
-                incoming_uid.as_ref(),
-                incoming_email.as_ref(),
+    let generated_id = incoming_uid
+        .or(incoming_email)
+        .map(|seed| {
+            format!(
+                "codebuddy_{:x}",
+                md5::compute(seed.to_lowercase().as_bytes())
             )
         })
-        .map(|a| a.id)
-        .unwrap_or(generated_id);
+        .unwrap_or_else(|| {
+            crate::modules::provider_identity::unidentified_id(
+                "codebuddy",
+                payload.enterprise_id.as_deref(),
+                &payload.access_token,
+            )
+        });
+    let incoming = crate::modules::provider_identity::identity(
+        "codebuddy",
+        payload.uid.as_deref(),
+        &payload.email,
+        payload.enterprise_id.as_deref(),
+    );
+    let mut index = crate::modules::provider_identity::matching_index(
+        &index_store()?,
+        &incoming,
+        &generated_id,
+        load_account_index_checked,
+    )?;
 
-    let existing = load_account(&account_id);
+    let (account_id, existing) = resolve_account(&index, &incoming, generated_id)?;
     let tags = existing.as_ref().and_then(|a| a.tags.clone());
     let created_at = existing.as_ref().map(|a| a.created_at).unwrap_or(now);
 
@@ -654,9 +329,7 @@ pub fn upsert_account(payload: CodebuddyOAuthCompletePayload) -> Result<Codebudd
     account.created_at = created_at;
     account.last_used = now;
 
-    save_account_file(&account)?;
-    refresh_summary(&mut index, &account);
-    save_account_index(&index)?;
+    save_indexed_account(&mut index, &account)?;
 
     logger::log_info(&format!(
         "CodeBuddy 账号已保存: id={}, email={}",
@@ -667,7 +340,7 @@ pub fn upsert_account(payload: CodebuddyOAuthCompletePayload) -> Result<Codebudd
 
 async fn refresh_account_token_once(account_id: &str) -> Result<CodebuddyAccount, String> {
     let started_at = Instant::now();
-    let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
+    let account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
     logger::log_info(&format!(
         "[CodeBuddy Refresh] 开始刷新账号: id={}, email={}",
         account.id, account.email
@@ -675,6 +348,17 @@ async fn refresh_account_token_once(account_id: &str) -> Result<CodebuddyAccount
 
     let (payload, quota_refresh_error) =
         codebuddy_oauth::refresh_payload_for_account(&account).await?;
+    let original = account;
+    let _guard = CODEBUDDY_ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let _writer = index_store()?.lock_writes()?;
+    let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
+    if account.access_token != original.access_token
+        || account.refresh_token != original.refresh_token
+    {
+        return Ok(account);
+    }
     let usage_refreshed = quota_refresh_error.is_none()
         && (payload.quota_raw.is_some() || payload.usage_raw.is_some());
     let tags = account.tags.clone();
@@ -695,8 +379,8 @@ async fn refresh_account_token_once(account_id: &str) -> Result<CodebuddyAccount
     }
     account.last_used = refreshed_at;
 
-    let updated = account.clone();
-    upsert_account_record(account)?;
+    save_indexed_account(&mut load_account_index_checked()?, &account)?;
+    let updated = account;
     logger::log_info(&format!(
         "[CodeBuddy Refresh] 刷新完成: id={}, email={}, elapsed={}ms",
         updated.id,
@@ -749,8 +433,11 @@ pub fn remove_account(account_id: &str) -> Result<(), String> {
     let _lock = CODEBUDDY_ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|_| "获取 CodeBuddy 账号锁失败".to_string())?;
-    let mut index = load_account_index();
+    let _writer = index_store()?.lock_writes()?;
+    let mut index = load_account_index_checked()?;
     index.accounts.retain(|item| item.id != account_id);
+    index.identity_revision = index.identity_revision.wrapping_add(1);
+    index.identity_maintenance_version = 0;
     save_account_index(&index)?;
     delete_account_file(account_id)?;
     Ok(())
@@ -767,133 +454,24 @@ pub fn update_account_tags(
     account_id: &str,
     tags: Vec<String>,
 ) -> Result<CodebuddyAccount, String> {
+    let _guard = CODEBUDDY_ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let _writer = index_store()?.lock_writes()?;
     let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
     account.tags = Some(tags);
     account.last_used = now_ts();
-    let updated = account.clone();
-    upsert_account_record(account)?;
-    Ok(updated)
+    save_indexed_account(&mut load_account_index_checked()?, &account)?;
+    Ok(account)
 }
 
 pub fn import_from_json(json_content: &str) -> Result<Vec<CodebuddyAccount>, String> {
-    if let Ok(account) = serde_json::from_str::<CodebuddyAccount>(json_content) {
-        let saved = upsert_account_record(account)?;
-        return Ok(vec![saved]);
-    }
-
-    if let Ok(accounts) = serde_json::from_str::<Vec<CodebuddyAccount>>(json_content) {
-        let mut result = Vec::new();
-        for account in accounts {
-            let saved = upsert_account_record(account)?;
-            result.push(saved);
-        }
-        return Ok(result);
-    }
-
-    if let Ok(value) = serde_json::from_str::<Value>(json_content) {
-        return import_from_json_value(value);
-    }
-
-    Err("无法解析 CodeBuddy JSON 导入内容".to_string())
-}
-
-fn import_from_json_value(value: Value) -> Result<Vec<CodebuddyAccount>, String> {
-    match value {
-        Value::Array(items) => {
-            if items.is_empty() {
-                return Err("导入数组为空".to_string());
-            }
-            let mut results = Vec::new();
-            for (idx, item) in items.into_iter().enumerate() {
-                let payload = payload_from_import_value(item)
-                    .map_err(|e| format!("第 {} 条记录解析失败: {}", idx + 1, e))?;
-                let account = upsert_account_record_from_payload(payload)?;
-                results.push(account);
-            }
-            Ok(results)
-        }
-        Value::Object(mut obj) => {
-            let object_value = Value::Object(obj.clone());
-            if let Ok(payload) = payload_from_import_value(object_value) {
-                let account = upsert_account_record_from_payload(payload)?;
-                return Ok(vec![account]);
-            }
-
-            if let Some(accounts) = obj
-                .remove("accounts")
-                .or_else(|| obj.remove("items"))
-                .and_then(|raw| raw.as_array().cloned())
-            {
-                if accounts.is_empty() {
-                    return Err("导入数组为空".to_string());
-                }
-                let mut results = Vec::new();
-                for (idx, item) in accounts.into_iter().enumerate() {
-                    let payload = payload_from_import_value(item)
-                        .map_err(|e| format!("第 {} 条记录解析失败: {}", idx + 1, e))?;
-                    let account = upsert_account_record_from_payload(payload)?;
-                    results.push(account);
-                }
-                return Ok(results);
-            }
-
-            Err("无法解析 CodeBuddy 导入对象".to_string())
-        }
-        _ => Err("CodeBuddy 导入 JSON 必须是对象或数组".to_string()),
-    }
-}
-
-fn upsert_account_record_from_payload(
-    payload: CodebuddyOAuthCompletePayload,
-) -> Result<CodebuddyAccount, String> {
-    // Release lock pattern: upsert_account already takes lock internally
-    drop(
-        CODEBUDDY_ACCOUNT_INDEX_LOCK
-            .lock()
-            .map_err(|_| "获取锁失败".to_string())?,
-    );
-    let now = now_ts();
-    let incoming_uid = normalize_identity(payload.uid.as_deref());
-    let incoming_email = normalize_email_identity(Some(payload.email.as_str()));
-    let identity_seed = incoming_uid
-        .or_else(|| incoming_email)
-        .unwrap_or_else(|| "codebuddy_user".to_string());
-    let generated_id = format!("codebuddy_{:x}", md5::compute(identity_seed.as_bytes()));
-
-    let account = CodebuddyAccount {
-        id: generated_id,
-        email: payload.email,
-        uid: payload.uid,
-        nickname: payload.nickname,
-        enterprise_id: payload.enterprise_id,
-        enterprise_name: payload.enterprise_name,
-        tags: None,
-        access_token: payload.access_token,
-        refresh_token: payload.refresh_token,
-        token_type: payload.token_type,
-        expires_at: payload.expires_at,
-        domain: payload.domain,
-        plan_type: payload.plan_type,
-        dosage_notify_code: payload.dosage_notify_code,
-        dosage_notify_zh: payload.dosage_notify_zh,
-        dosage_notify_en: payload.dosage_notify_en,
-        payment_type: payload.payment_type,
-        quota_raw: payload.quota_raw,
-        auth_raw: payload.auth_raw,
-        profile_raw: payload.profile_raw,
-        usage_raw: payload.usage_raw,
-        status: payload.status,
-        status_reason: payload.status_reason,
-        last_checkin_time: None,
-        checkin_streak: 0,
-        checkin_rewards: None,
-        quota_query_last_error: None,
-        quota_query_last_error_at: None,
-        usage_updated_at: None,
-        created_at: now,
-        last_used: now,
-    };
-    upsert_account_record(account)
+    crate::modules::provider_json_import::save_rows(
+        json_content,
+        |_| {},
+        upsert_account_record,
+        import_payload_saver(),
+    )
 }
 
 fn payload_from_import_value(raw: Value) -> Result<CodebuddyOAuthCompletePayload, String> {
@@ -1310,6 +888,7 @@ pub fn run_quota_alert_if_needed() -> Result<(), String> {
 
         if should_alert {
             last_sent.insert(cooldown_key, now);
+            #[cfg(feature = "desktop")]
             if let Some(app) = crate::get_app_handle() {
                 let msg = account
                     .dosage_notify_zh

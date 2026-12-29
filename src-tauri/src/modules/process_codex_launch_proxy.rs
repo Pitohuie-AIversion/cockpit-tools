@@ -3,27 +3,72 @@
 pub enum CodexLaunchProxy {
     Inherit,
     Direct,
-    Proxy(String),
+    Managed(u16),
+    ClientDefaults,
 }
 
 impl CodexLaunchProxy {
     pub fn append_electron_args(&self, args: &mut Vec<String>) {
         match self {
+            Self::ClientDefaults => (),
             Self::Inherit => append_global_electron_proxy_args(args),
             Self::Direct => {
                 clear_electron_proxy_args(args);
                 args.push("--no-proxy-server".into());
             }
-            Self::Proxy(url) => append_electron_proxy_args(args, url),
+            Self::Managed(port) => append_managed_desktop_proxy_args(
+                args, *port, &config::get_codex_proxy_direct_hosts(),
+            ),
         }
+    }
+
+    #[cfg(windows)]
+    fn prepare_windows_cua(&self, home: &std::path::Path, env: &[(&str, String)]) {
+        // ClientDefaults inherits the parent environment, but must not persist it in the plugin.
+        let pairs = if matches!(self, Self::ClientDefaults | Self::Direct) { &[][..] } else { env };
+        crate::codex_cua_proxy::prepare(Some(home), pairs, matches!(self, Self::Inherit));
+    }
+
+    // Windows desktop children need HTTP proxy URLs for Node's environment
+    // proxy support. The managed loopback endpoint also accepts HTTP CONNECT.
+    // Node rejects HTTP_PROXY=socks5h://... during startup, so leaving SOCKS
+    // URLs in place forced the whole process tree to disable env proxying and
+    // made ChatGPT's Node app-server connect directly for workspace routing.
+    #[cfg(any(windows, test))]
+    fn windows_desktop_env(&self) -> Vec<(&'static str, String)> {
+        if let Self::Managed(port) = self {
+            let mut pairs = managed_windows_desktop_proxy_env_pairs(*port);
+            pairs.push(("NODE_USE_ENV_PROXY", "1".into()));
+            return pairs;
+        }
+        self.env_overrides()
+    }
+
+    pub(crate) fn dotenv_overrides(&self) -> Result<Vec<(&'static str, String)>, String> {
+        if matches!(self, Self::Managed(0)) { return Err("PROXY_ENV_STORAGE".into()); }
+        if matches!(self, Self::Inherit | Self::ClientDefaults) { return Ok(Vec::new()); }
+        #[cfg(windows)]
+        if let Self::Managed(port) = self {
+            return Ok(managed_windows_desktop_proxy_env_pairs(*port));
+        }
+        Ok(self.env_overrides())
     }
 
     // Explicit empty overrides also work across LaunchServices and the Windows
     // package helper, whose child can inherit an environment different from ours.
-    fn env_overrides(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn env_overrides(&self) -> Vec<(&'static str, String)> {
         match self {
-            Self::Inherit => Vec::new(),
-            Self::Proxy(url) => account_proxy_env_pairs(url),
+            Self::Inherit => {
+                let direct_hosts = config::get_codex_proxy_direct_hosts();
+                let pairs = managed_proxy_env_pairs_for_platform(Some("codex"), !direct_hosts.is_empty());
+                proxy_env_with_direct_hosts(pairs, &direct_hosts)
+            }
+            Self::ClientDefaults => ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"]
+                .into_iter().map(|key| (key, std::env::var(key).unwrap_or_default())).collect(),
+            Self::Managed(port) => proxy_env_with_direct_hosts(
+                managed_desktop_proxy_env_pairs(*port),
+                &config::get_codex_proxy_direct_hosts(),
+            ),
             Self::Direct => [
                 ("http_proxy", ""),
                 ("https_proxy", ""),
@@ -41,147 +86,114 @@ impl CodexLaunchProxy {
     }
 }
 
-#[cfg(test)]
-mod codex_direct_launch_tests {
-    use super::*;
+#[cfg(any(windows, test))]
+fn managed_windows_desktop_proxy_env_pairs(port: u16) -> Vec<(&'static str, String)> {
+    // The local managed listener supports SOCKS5 and HTTP CONNECT on the same
+    // port. Node's NODE_USE_ENV_PROXY only accepts http(s):// proxy URLs, and
+    // its WebSocket transport checks that variable before using proxyEnv.
+    proxy_env_with_direct_hosts(
+        account_proxy_env_pairs(&format!("http://127.0.0.1:{port}")),
+        &config::get_codex_proxy_direct_hosts(),
+    )
+}
 
-    fn assert_direct_env(command: &Command) {
-        for name in [
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "no_proxy",
-            "NO_PROXY",
-        ] {
-            let expected = if name.eq_ignore_ascii_case("no_proxy") {
-                "*"
-            } else {
-                ""
-            };
-            assert!(
-                command.get_envs().any(|(key, value)| {
-                    key.to_string_lossy().eq_ignore_ascii_case(name)
-                        && value.and_then(|value| value.to_str()) == Some(expected)
-                }),
-                "missing direct override: {name}"
-            );
+fn proxy_env_with_direct_hosts(
+    mut pairs: Vec<(&'static str, String)>,
+    direct_hosts: &[String],
+) -> Vec<(&'static str, String)> {
+    if direct_hosts.is_empty() {
+        return pairs;
+    }
+    let existing = pairs
+        .iter()
+        .find_map(|(key, value)| (*key == "no_proxy").then_some(value.as_str()))
+        .unwrap_or("");
+    let merged = crate::modules::codex_protocol::merge_local_no_proxy(&format!(
+        "{existing},{}",
+        direct_hosts.join(",")
+    ));
+    pairs.retain(|(key, _)| !key.eq_ignore_ascii_case("no_proxy"));
+    pairs.extend([("no_proxy", merged.clone()), ("NO_PROXY", merged)]);
+    pairs
+}
+
+pub(crate) fn proxy_environment_for_check(proxy: &CodexLaunchProxy) -> std::collections::BTreeMap<String, String> {
+    let mut result = std::collections::BTreeMap::new();
+    for key in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        if let Ok(value) = std::env::var(key).or_else(|_| std::env::var(key.to_ascii_uppercase())) {
+            result.insert(key.to_owned(), value);
         }
     }
-
-    #[test]
-    fn direct_launch_replaces_proxy_pac_and_autodetect_without_losing_other_args() {
-        let mut args = [
-            "--proxy-server",
-            "socks5://127.0.0.1:48825",
-            "--proxy-pac-url=https://pac.invalid/config",
-            "--proxy-pac-url",
-            "https://pac.invalid/other",
-            "--proxy-bypass-list",
-            "*",
-            "--proxy-auto-detect",
-            "--no-proxy-server",
-            "--remote-debugging-port=9222",
-            "--user-data-dir=profile",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        CodexLaunchProxy::Direct.append_electron_args(&mut args);
-        assert_eq!(
-            args,
-            [
-                "--remote-debugging-port=9222",
-                "--user-data-dir=profile",
-                "--no-proxy-server"
-            ]
-        );
-        CodexLaunchProxy::Direct.append_electron_args(&mut args);
-        assert_eq!(
-            args.iter()
-                .filter(|arg| *arg == "--no-proxy-server")
-                .count(),
-            1
-        );
+    let mut command = Command::new("never-launched-proxy-check");
+    apply_effective_proxy_env_to_command(&mut command, proxy);
+    for (key, value) in command.get_envs() {
+        result.insert(key.to_string_lossy().to_ascii_lowercase(), value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default());
     }
+    result
+}
 
-    #[test]
-    fn direct_launch_overrides_old_environment_in_the_real_command_builder() {
-        let mut command = Command::new("never-launched-client");
-        command.envs(account_proxy_env_pairs("socks5://127.0.0.1:48825"));
-        command.env("CODEX_HOME", "profile");
-        apply_effective_proxy_env_to_command(&mut command, &CodexLaunchProxy::Direct);
-        assert_direct_env(&command);
-        assert!(command
-            .get_envs()
-            .any(|(key, value)| key == "CODEX_HOME"
-                && value == Some(std::ffi::OsStr::new("profile"))));
+#[test]
+fn regression_managed_windows_proxy_keeps_node_env_proxy_enabled_with_http_connect_urls() {
+    let proxy = CodexLaunchProxy::Managed(17241);
+    let env = proxy.windows_desktop_env();
+    assert!(proxy.env_overrides().contains(&("HTTP_PROXY", "socks5h://127.0.0.1:17241".into())));
+    for key in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        let value = env
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.as_str());
+        assert_eq!(value, Some("http://127.0.0.1:17241"), "{key}");
     }
+    assert!(env.contains(&("NODE_USE_ENV_PROXY", "1".into())));
+    assert!(!env
+        .iter()
+        .any(|(_, value)| value.starts_with("socks")));
+    for other in [proxy.dotenv_overrides().unwrap(), CodexLaunchProxy::Direct.windows_desktop_env(),
+        CodexLaunchProxy::ClientDefaults.windows_desktop_env()] {
+        assert!(!other.iter().any(|(key, _)| *key == "NODE_USE_ENV_PROXY"));
+    }
+    #[cfg(windows)]
+    for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        let value = proxy
+            .dotenv_overrides()
+            .unwrap()
+            .into_iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value);
+        assert_eq!(value.as_deref(), Some("http://127.0.0.1:17241"), "{key}");
+    }
+}
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn launchservices_receives_explicit_empty_proxy_overrides_and_full_bypass() {
-        let mut command = Command::new("open");
-        append_effective_proxy_env_to_open_args(&mut command, &CodexLaunchProxy::Direct);
-        let args: Vec<_> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        for (name, expected) in CodexLaunchProxy::Direct.env_overrides() {
-            assert!(args
-                .windows(2)
-                .any(|pair| pair[0] == "--env" && pair[1] == format!("{name}={expected}")));
-        }
-        assert!(!args.iter().any(|arg| arg.contains("127.0.0.1:")));
+#[test]
+fn managed_windows_desktop_proxy_urls_are_node_compatible_http_connect() {
+    let pairs = managed_windows_desktop_proxy_env_pairs(17241);
+    for key in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        let value = pairs
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.as_str());
+        assert_eq!(value, Some("http://127.0.0.1:17241"), "{key}");
+        let parsed = url::Url::parse(value.unwrap()).unwrap();
+        assert_eq!(parsed.scheme(), "http");
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.port(), Some(17241));
     }
-
-    #[test]
-    fn windows_package_payload_keeps_direct_overrides_for_default_and_managed_profiles() {
-        use base64::Engine as _;
-        for profile in [None, Some("managed-profile")] {
-            let mut env: Vec<_> = account_proxy_env_pairs("http://127.0.0.1:7897")
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value))
-                .collect();
-            env.extend(
-                CodexLaunchProxy::Direct
-                    .env_overrides()
-                    .into_iter()
-                    .map(|(key, value)| (key.to_owned(), value)),
-            );
-            let mut args = vec!["--proxy-server=http://127.0.0.1:7897".into()];
-            CodexLaunchProxy::Direct.append_electron_args(&mut args);
-            let request = codex_package_launcher::LaunchRequest {
-                family_name: "OpenAI.Codex_fixture".into(),
-                app_id: "CodexGui".into(),
-                executable: "never-launched-client.exe".into(),
-                args,
-                env,
-                codex_home: profile.map(str::to_owned),
-                app_user_data_dir: profile.map(str::to_owned),
-                result_path: PathBuf::from("unused-receipt"),
-                nonce: "fixture".into(),
-                verify_only: false,
-            };
-            let encoded = base64::engine::general_purpose::STANDARD
-                .encode(serde_json::to_vec(&request).unwrap());
-            let decoded: codex_package_launcher::LaunchRequest = serde_json::from_slice(
-                &base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .unwrap(),
-            )
-            .unwrap();
-            let command = decoded.child_command();
-            assert_direct_env(&command);
-            assert_eq!(
-                command.get_args().collect::<Vec<_>>(),
-                [std::ffi::OsStr::new("--no-proxy-server")]
-            );
-            for name in ["CODEX_HOME", "CODEX_ELECTRON_USER_DATA_PATH"] {
-                let value = command.get_envs().find(|(key, _)| *key == name).unwrap().1;
-                assert_eq!(value.and_then(|value| value.to_str()), profile);
-            }
-        }
-    }
+    assert!(pairs
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("no_proxy"))
+        .all(|(_, value)| value.contains("127.0.0.1") && value.contains("localhost")));
 }

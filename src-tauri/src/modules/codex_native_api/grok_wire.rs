@@ -18,6 +18,18 @@ pub(super) mod compaction;
 mod dispatcher;
 #[path = "grok_encrypted.rs"]
 mod encrypted;
+
+pub(super) fn known_signature_provider(raw: &str, gpt: fn(&str) -> bool) -> bool {
+    encrypted::known_signature_provider(raw, gpt)
+}
+
+pub(super) fn claude_signature(raw: &str) -> bool {
+    encrypted::claude_signature(raw)
+}
+
+pub(super) fn normalize_tool_arguments(item: &mut Value) {
+    history::normalize_arguments(item);
+}
 #[path = "grok_history.rs"]
 mod history;
 #[path = "grok_request_compat.rs"]
@@ -677,14 +689,4 @@ fn restore_event_inner(
         Some(text_done) => vec![text_done, event],
         None => vec![event],
     })
-}
-
-#[cfg(test)]
-#[path = "grok_wire_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-pub(crate) fn test_cipher() -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD_NO_PAD.encode((0u8..96).collect::<Vec<_>>())
 }

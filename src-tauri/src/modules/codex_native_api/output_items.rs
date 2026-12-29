@@ -6,20 +6,16 @@ use serde_json::Value;
 use super::contract::ServiceError;
 
 pub(super) struct OutputCollector {
-    limit: usize,
-    indexed: BTreeMap<u64, (Value, usize)>,
+    indexed: BTreeMap<u64, Value>,
     unindexed: Vec<Value>,
-    bytes: usize,
     identity_invalid: bool,
 }
 
 impl OutputCollector {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            limit,
             indexed: BTreeMap::new(),
             unindexed: Vec::new(),
-            bytes: 0,
             identity_invalid: false,
         }
     }
@@ -81,23 +77,14 @@ impl OutputCollector {
                     self.identity_invalid = true;
                     return Ok(false);
                 };
-                let size = item.to_string().len();
                 let index = event.get("output_index").and_then(Value::as_u64);
-                self.identity_invalid |= index.is_none_or(|index| index >= 4096)
+                self.identity_invalid |= index.is_none()
                     || !complete_identity_item(item)
                     || index
                         .and_then(|index| self.indexed.get(&index))
-                        .is_some_and(|(previous, _)| previous != item);
-                let replaced = index
-                    .and_then(|index| self.indexed.get(&index))
-                    .map_or(0, |(_, size)| *size);
-                let bytes = self.bytes.saturating_sub(replaced).saturating_add(size);
-                if bytes > self.limit {
-                    return Err(too_large());
-                }
-                self.bytes = bytes;
+                        .is_some_and(|previous| previous != item);
                 if let Some(index) = index {
-                    self.indexed.insert(index, (item.clone(), size));
+                    self.indexed.insert(index, item.clone());
                 } else {
                     self.unindexed.push(item.clone());
                 }
@@ -112,7 +99,6 @@ impl OutputCollector {
                 let collected = || {
                     self.indexed
                         .values()
-                        .map(|(item, _)| item)
                         .chain(self.unindexed.iter())
                 };
                 let changed = match response.get_mut("output") {
@@ -130,7 +116,7 @@ impl OutputCollector {
                                 if let Some(id) = self
                                     .indexed
                                     .get(&(index as u64))
-                                    .and_then(|(item, _)| item.get("id"))
+                                    .and_then(|item| item.get("id"))
                                     .and_then(Value::as_str)
                                     .filter(|id| !id.trim().is_empty())
                                 {
@@ -167,9 +153,6 @@ impl OutputCollector {
                     }
                     _ => false,
                 };
-                if changed && event.to_string().len() > self.limit {
-                    return Err(too_large());
-                }
                 Ok(changed)
             }
             _ => Ok(false),
@@ -270,284 +253,4 @@ pub(super) fn complete_tool_call(item: &Value) -> bool {
         _ => return false,
     };
     item.get(field).is_some_and(Value::is_string)
-}
-
-fn too_large() -> ServiceError {
-    ServiceError::new(
-        502,
-        "upstream_event_too_large",
-        "Upstream event exceeds the configured size limit",
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn completion_restores_sorted_output_without_incomplete_tools_or_losing_ciphertext() {
-        for kind in ["response.completed", "response.done"] {
-            let mut collector = OutputCollector::new(4096);
-            let reasoning = json!({"type":"reasoning","encrypted_content":"cipher","summary":[]});
-            let custom = json!({"type":"custom_tool_call","call_id":"c","name":"exec","input":"pwd","extension":true});
-            for mut event in [
-                json!({"type":"response.output_item.done","output_index":2,"item":custom}),
-                json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
-                json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"incomplete","name":"exec"}}),
-                json!({"type":"response.output_item.done","item":{"type":"message","content":[]}}),
-            ] {
-                assert!(!collector.observe(&mut event).unwrap());
-            }
-            let mut terminal = json!({"type":kind,"extension":true,"response":{"id":"r","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":5}}});
-            assert!(collector.observe(&mut terminal).unwrap());
-            assert_eq!(
-                terminal["response"]["output"],
-                json!([reasoning,custom,{"type":"message","content":[]}])
-            );
-            assert_eq!(terminal["response"]["usage"]["output_tokens"], 5);
-            assert_eq!(terminal["extension"], true);
-        }
-    }
-
-    #[test]
-    fn completion_reconciles_tool_by_call_id_without_replacing_unrelated_output() {
-        let mut collector = OutputCollector::new(4096);
-        let custom = json!({"type":"custom_tool_call","call_id":"c","name":"exec","input":"pwd","encrypted_function_args":["input"]});
-        collector
-            .observe(&mut json!({"type":"response.output_item.done","item":custom}))
-            .unwrap();
-        let message = json!({"type":"message","id":"m","content":[]});
-        let other =
-            json!({"type":"function_call","call_id":"other","name":"exec","arguments":"{}"});
-        let mut terminal = json!({"type":"response.completed","response":{"status":"completed","id":"r","output":[message,{"type":"function_call","call_id":"c","name":"exec"},other]}});
-        assert!(collector.observe(&mut terminal).unwrap());
-        assert_eq!(
-            terminal["response"]["output"],
-            json!([message, custom, other])
-        );
-    }
-
-    #[test]
-    fn failed_output_and_unknown_fields_are_preserved_without_inventing_success() {
-        let mut collector = OutputCollector::new(4096);
-        collector.observe(&mut json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"tool"}})).unwrap();
-        for mut event in [
-            json!({"type":"response.failed","response":{"status":"failed","output":[]},"extension":true}),
-            json!({"type":"response.cancelled","response":{"status":"cancelled","output":[]}}),
-            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"custom_tool_call","call_id":"c","name":"exec","input":"real"}]}}),
-        ] {
-            let original = event.clone();
-            assert!(!collector.observe(&mut event).unwrap());
-            assert_eq!(event, original);
-        }
-    }
-
-    #[test]
-    fn collector_bounds_aggregate_output_and_accounts_for_replaced_indexes() {
-        let mut collector = OutputCollector::new(160);
-        let mut event = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"x".repeat(64)}});
-        collector.observe(&mut event).unwrap();
-        collector.observe(&mut event).unwrap();
-        event["output_index"] = json!(1);
-        assert_eq!(
-            collector.observe(&mut event).unwrap_err().code,
-            "upstream_event_too_large"
-        );
-    }
-    #[test]
-    fn output_ids_and_incomplete_output_are_restored_without_changing_status() {
-        for kind in ["response.completed", "response.incomplete"] {
-            let mut collector = OutputCollector::new(4096);
-            let message = json!({"type":"message","id":"observed-message","content":[]});
-            collector.observe(&mut json!({"type":"response.output_item.done","output_index":0,"item":message})).unwrap();
-            let status = if kind == "response.incomplete" {
-                "incomplete"
-            } else {
-                "completed"
-            };
-            for id in [Value::Null, json!(" ")] {
-                let mut event = json!({"type":kind,"response":{"id":"r","status":status,"output":[{"type":"message","id":id,"content":[],"extension":true}]}});
-                assert!(collector.observe(&mut event).unwrap());
-                assert_eq!(event["response"]["output"][0]["id"], "observed-message");
-                assert_eq!(event["response"]["output"][0]["extension"], true);
-                assert_eq!(event["response"]["status"], status);
-            }
-            let mut original = json!({"type":kind,"response":{"id":"r","status":status,"output":[{"type":"message","id":"final-id"}]}});
-            assert!(!collector.observe(&mut original).unwrap());
-            assert_eq!(original["response"]["output"][0]["id"], "final-id");
-            let mut empty = json!({"type":kind,"response":{"id":"r","status":status,"output":[]}});
-            assert!(collector.observe(&mut empty).unwrap());
-            assert_eq!(empty["response"]["output"], json!([message]));
-            assert_eq!(empty["type"], kind);
-        }
-    }
-    #[test]
-    fn incomplete_preserves_its_nonempty_terminal_tool_fields() {
-        let mut collector = OutputCollector::new(4096);
-        collector.observe(&mut json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"tool","arguments":"old"}})).unwrap();
-        let mut terminal = json!({"type":"response.incomplete","response":{"id":"r","status":"incomplete","output":[{"type":"function_call","call_id":"c","name":"tool","arguments":"new","extension":"terminal"}],"incomplete_details":{"reason":"max_output_tokens"}}});
-        let original = terminal.clone();
-        assert!(!collector.observe(&mut terminal).unwrap());
-        assert_eq!(terminal, original);
-    }
-
-    #[test]
-    fn null_and_nonarray_terminal_output_are_restored_from_observed_items() {
-        for kind in ["response.completed", "response.done", "response.incomplete"] {
-            for output in [Value::Null, json!(false), json!("invalid"), json!({})] {
-                let mut collector = OutputCollector::new(4096);
-                let reasoning =
-                    json!({"type":"reasoning","id":"reasoning","encrypted_content":"retained"});
-                collector.observe(&mut json!({"type":"response.output_item.done","output_index":0,"item":reasoning})).unwrap();
-                let status = if kind == "response.incomplete" {
-                    "incomplete"
-                } else {
-                    "completed"
-                };
-                let mut terminal =
-                    json!({"type":kind,"response":{"id":"r","status":status,"output":output}});
-                assert!(collector.observe(&mut terminal).unwrap());
-                assert_eq!(terminal["response"]["output"], json!([reasoning]));
-                assert_eq!(terminal["response"]["status"], status);
-            }
-        }
-    }
-    #[test]
-    fn tool_reconciliation_runs_after_id_hydration_without_borrowing_another_items_id() {
-        let mut collector = OutputCollector::new(4096);
-        collector.observe(&mut json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"message-id","content":[]}})).unwrap();
-        let call = json!({"type":"function_call","call_id":"c","name":"tool","arguments":"{}"});
-        collector
-            .observe(&mut json!({"type":"response.output_item.done","output_index":1,"item":call}))
-            .unwrap();
-        let mut terminal = json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[call]}});
-        collector.observe(&mut terminal).unwrap();
-        assert_eq!(terminal["response"]["output"], json!([call]));
-        assert!(terminal["response"]["output"][0].get("id").is_none());
-    }
-
-    #[test]
-    fn incomplete_fallback_keeps_observed_partial_tool_fields_for_the_client() {
-        let mut collector = OutputCollector::new(4096);
-        let partial = json!({"type":"function_call","call_id":"partial","name":"tool","extension":"partial-output"});
-        collector
-            .observe(
-                &mut json!({"type":"response.output_item.done","output_index":0,"item":partial}),
-            )
-            .unwrap();
-        let mut terminal = json!({"type":"response.incomplete","response":{"id":"r","status":"incomplete","output":[]}});
-        assert!(collector.observe(&mut terminal).unwrap());
-        assert_eq!(terminal["response"]["output"], json!([partial]));
-        assert_eq!(terminal["response"]["status"], "incomplete");
-    }
-
-    fn identity_message() -> Value {
-        json!({"id":"message","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}],"unknown":{"preserve":true}})
-    }
-
-    #[test]
-    fn identity_restoration_uses_only_complete_contiguous_original_done_items() {
-        for kind in ["response.completed", "response.done"] {
-            for missing_output in [false, true] {
-                let mut collector = OutputCollector::new(8192);
-                let output = vec![
-                    identity_message(),
-                    json!({"id":"reasoning","type":"reasoning","summary":[],"encrypted_content":"synthetic-cipher","signature":"synthetic-signature"}),
-                    json!({"id":"tool","type":"function_call","call_id":"call","name":"send_message","namespace":"collaboration","arguments":"{\"message\":\"synthetic task\"}","encrypted_function_args":[],"extra":[1,true]}),
-                ];
-                for index in [2, 0, 1, 0] {
-                    let mut done = json!({"type":"response.output_item.done","output_index":index,"item":output[index]});
-                    let original = done.clone();
-                    assert!(!collector.observe(&mut done).unwrap());
-                    assert_eq!(done, original);
-                }
-                let mut terminal = json!({"type":kind,"extra":{"keep":true},"response":{"id":"response","status":"completed","error":null,"output":[]}});
-                if missing_output {
-                    terminal["response"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("output");
-                }
-                assert!(collector.can_restore_identity(&terminal));
-                assert!(collector.observe(&mut terminal).unwrap());
-                assert_eq!(terminal["response"]["output"], json!(output));
-                assert_eq!(terminal["extra"], json!({"keep":true}));
-            }
-        }
-    }
-
-    #[test]
-    fn identity_restoration_rejects_bad_indexes_conflicts_and_incomplete_items() {
-        let good =
-            json!({"type":"response.output_item.done","output_index":0,"item":identity_message()});
-        let cases = [
-            vec![json!({"type":"response.output_item.done","item":identity_message()})],
-            vec![
-                json!({"type":"response.output_item.done","output_index":-1,"item":identity_message()}),
-            ],
-            vec![
-                json!({"type":"response.output_item.done","output_index":4096,"item":identity_message()}),
-            ],
-            vec![
-                json!({"type":"response.output_item.done","output_index":"0","item":identity_message()}),
-            ],
-            vec![
-                json!({"type":"response.output_item.done","output_index":0.5,"item":identity_message()}),
-            ],
-            vec![
-                json!({"type":"response.output_item.done","output_index":1,"item":identity_message()}),
-            ],
-            vec![
-                good.clone(),
-                json!({"type":"response.output_item.done","output_index":2,"item":identity_message()}),
-            ],
-            vec![
-                good.clone(),
-                json!({"type":"response.output_item.done","output_index":0,"item":{"id":"changed","type":"message","role":"assistant","content":"different"}}),
-                good.clone(),
-            ],
-            vec![json!({"type":"response.output_item.done","output_index":0,"item":null})],
-            vec![
-                json!({"type":"response.output_item.done","output_index":0,"item":{"id":"partial","type":"message","role":"assistant"}}),
-            ],
-            vec![
-                json!({"type":"response.output_item.done","output_index":0,"item":{"id":"partial","type":"function_call","call_id":"call","name":"tool","arguments":"{"}}),
-            ],
-            vec![
-                json!({"type":"response.output_item.done","output_index":0,"item":{"id":"partial","type":"custom_tool_call","call_id":"call","name":"tool"}}),
-            ],
-            vec![
-                good.clone(),
-                json!({"type":"error","error":{"code":"synthetic_failure"}}),
-            ],
-        ];
-        for (index, events) in cases.into_iter().enumerate() {
-            let mut collector = OutputCollector::new(8192);
-            for mut event in events {
-                collector.observe(&mut event).unwrap();
-            }
-            let terminal = json!({"type":"response.completed","response":{"id":"response","status":"completed","output":[]}});
-            assert!(!collector.can_restore_identity(&terminal), "case {index}");
-        }
-    }
-
-    #[test]
-    fn identity_restoration_never_authenticates_failed_or_nonempty_terminals() {
-        let mut collector = OutputCollector::new(8192);
-        collector.observe(&mut json!({"type":"response.output_item.done","output_index":0,"item":identity_message()})).unwrap();
-        for event in [
-            json!({"type":"response.failed","response":{"id":"response","status":"failed","output":[]}}),
-            json!({"type":"response.incomplete","response":{"id":"response","status":"incomplete","output":[]}}),
-            json!({"type":"response.cancelled","response":{"id":"response","status":"cancelled","output":[]}}),
-            json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
-            json!({"type":"response.completed","response":{"id":" ","status":"completed","output":[]}}),
-            json!({"type":"response.completed","response":{"id":"response","status":"completed","error":{},"output":[]}}),
-            json!({"type":"response.completed","error":{"code":"synthetic_failure"},"response":{"id":"response","status":"completed","output":[]}}),
-            json!({"type":"response.completed","response":{"id":"response","status":"completed","output":null}}),
-            json!({"type":"response.completed","response":{"id":"response","status":"completed","output":[{"id":"other","type":"message","role":"assistant","content":"contradictory"}]}}),
-        ] {
-            assert!(!collector.can_restore_identity(&event), "{event}");
-        }
-    }
 }

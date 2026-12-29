@@ -1,28 +1,8 @@
 // Claude 账号模块：Desktop authentication export, session validation and login helpers。
 // 通过 include! 保持原 modules::claude_account 作用域和私有调用关系。
-#[cfg(test)]
-mod electron_runtime_tests {
-    use super::{electron_runtime_download_url, test_electron_runtime_asset_for};
 
-    #[test]
-    fn electron_runtime_assets_are_pinned_with_sha256() {
-        for (os, arch, platform_key) in [
-            ("macos", "aarch64", "darwin-arm64"),
-            ("macos", "x86_64", "darwin-x64"),
-            ("windows", "x86_64", "win32-x64"),
-            ("windows", "aarch64", "win32-arm64"),
-            ("linux", "x86_64", "linux-x64"),
-            ("linux", "aarch64", "linux-arm64"),
-        ] {
-            let asset = test_electron_runtime_asset_for(os, arch).expect("asset should exist");
-            assert_eq!(asset.platform_key, platform_key);
-            assert!(asset.file_name.starts_with("electron-v42.4.0-"));
-            assert_eq!(asset.sha256.len(), 64);
-            assert!(asset.sha256.chars().all(|ch| ch.is_ascii_hexdigit()));
-            assert!(electron_runtime_download_url(&asset).contains(asset.file_name));
-        }
-    }
-}
+#[path = "claude_desktop_probe_process.rs"]
+mod desktop_probe_process;
 
 #[cfg(target_os = "windows")]
 fn electron_cli_path_arg(path: &Path) -> String {
@@ -39,19 +19,90 @@ fn electron_cli_path_arg(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn launch_platform_desktop_auth_helper(
-    user_data_dir: &Path,
-    status_file: &Path,
-    export_file: &Path,
-    mode: &str,
-) -> Result<u32, String> {
-    launch_platform_desktop_auth_helper_with_args(
-        user_data_dir,
-        status_file,
-        export_file,
-        mode,
-        &[],
-    )
+type DesktopLoginHelper = std::sync::Arc<Mutex<std::process::Child>>;
+
+// Interactive helpers may exit without a cancel callback (for example, the
+// verification window is closed). Reap them without blocking a runtime worker.
+fn watch_desktop_login_helper(helper: desktop_probe_process::Helper) -> DesktopLoginHelper {
+    let child = std::sync::Arc::new(Mutex::new(helper.child));
+    let watched = child.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut child = match watched.try_lock() {
+                Ok(child) => child,
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(_)) => break,
+            };
+            match child.try_wait() {
+                Ok(None) => continue,
+                Ok(Some(_)) => break,
+                Err(error) => {
+                    logger::log_warn(&format!("[Claude Auth] helper wait failed: {error}"));
+                    break;
+                }
+            }
+        }
+    });
+    child
+}
+
+fn stop_desktop_login_helper(state: &PendingClaudeDesktopLoginState) {
+    if let Some(helper) = &state.helper {
+        // Hold the handle until signalling so reaping cannot race with PID reuse.
+        let Ok(mut child) = helper.lock() else { return };
+        if matches!(child.try_wait(), Ok(None)) {
+            terminate_desktop_auth_helper(Some(child.id()));
+        }
+    } else if let Some(pid) = state.helper_pid {
+        // A persisted PID may have been reused after the host exited.
+        let mut system = sysinfo::System::new();
+        let handle = sysinfo::Pid::from_u32(pid);
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[handle]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+        );
+        if system.process(handle).is_some_and(|process| {
+            desktop_login_helper_owns_profile(process.cmd(), &state.user_data_dir)
+        }) {
+            terminate_desktop_auth_helper(Some(pid));
+        }
+    }
+}
+
+fn desktop_login_helper_owns_profile(args: &[std::ffi::OsString], profile: &Path) -> bool {
+    let filter = |path: &std::ffi::OsStr| {
+        Path::new(path).file_name() == Some(std::ffi::OsStr::new("claude-desktop-auth-helper.cjs"))
+    };
+    if !args.iter().skip(1).any(|arg| filter(arg)) {
+        return false;
+    }
+    let profile = crate::modules::instance_storage_cleanup::path_key(profile);
+    args.windows(2).any(|pair| {
+        pair[0] == "--user-data-dir"
+            && crate::modules::instance_storage_cleanup::path_key(Path::new(&pair[1])) == profile
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_probe_restored_login_pid_requires_the_exact_helper_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("login profile");
+    let mut args = vec![
+        "electron".into(),
+        "claude-desktop-auth-helper.cjs".into(),
+        "--user-data-dir".into(),
+        path.as_os_str().to_owned(),
+    ];
+    assert!(desktop_login_helper_owns_profile(&args, &path));
+    assert!(!desktop_login_helper_owns_profile(
+        &args,
+        &path.with_extension("other")
+    ));
+    args[1] = "another-app.js".into();
+    assert!(!desktop_login_helper_owns_profile(&args, &path));
 }
 
 fn launch_platform_desktop_auth_helper_with_args(
@@ -60,7 +111,7 @@ fn launch_platform_desktop_auth_helper_with_args(
     export_file: &Path,
     mode: &str,
     extra_args: &[(&str, &Path)],
-) -> Result<u32, String> {
+) -> Result<DesktopLoginHelper, String> {
     launch_platform_desktop_auth_helper_with_args_and_progress(
         user_data_dir,
         status_file,
@@ -69,6 +120,7 @@ fn launch_platform_desktop_auth_helper_with_args(
         extra_args,
         None,
     )
+    .map(watch_desktop_login_helper)
 }
 
 fn launch_platform_desktop_auth_helper_with_progress(
@@ -77,7 +129,7 @@ fn launch_platform_desktop_auth_helper_with_progress(
     export_file: &Path,
     mode: &str,
     progress: Option<&ClaudeDesktopLoginProgressContext>,
-) -> Result<u32, String> {
+) -> Result<DesktopLoginHelper, String> {
     launch_platform_desktop_auth_helper_with_args_and_progress(
         user_data_dir,
         status_file,
@@ -86,6 +138,7 @@ fn launch_platform_desktop_auth_helper_with_progress(
         &[],
         progress,
     )
+    .map(watch_desktop_login_helper)
 }
 
 fn launch_platform_desktop_auth_helper_with_args_and_progress(
@@ -95,7 +148,7 @@ fn launch_platform_desktop_auth_helper_with_args_and_progress(
     mode: &str,
     extra_args: &[(&str, &Path)],
     progress: Option<&ClaudeDesktopLoginProgressContext>,
-) -> Result<u32, String> {
+) -> Result<desktop_probe_process::Helper, String> {
     emit_desktop_login_progress(progress, "resolve-runtime", Some(2.0), None, None);
     let helper_script = find_desktop_auth_helper_script()?;
     let electron = find_electron_executable_for_desktop_auth(progress)?;
@@ -146,25 +199,46 @@ fn launch_platform_desktop_auth_helper_with_args_and_progress(
         } else {
             "https://claude.ai/"
         });
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .spawn()
+    let is_probe = matches!(mode, "cookie_probe" | "probe");
+    let mut child = desktop_probe_process::Helper::spawn(&mut command, is_probe)
         .map_err(|e| format!("启动 Claude 授权窗口失败: {}", e))?;
-    let child_id = child.id();
+    let child_id = child.child.id();
+    if !is_probe {
+        check_desktop_auth_helper_started(&mut child.child, user_data_dir)?;
+    }
+    logger::log_info(&format!(
+        "[Claude Auth] helper 已启动: pid={}, stdout={}, stderr={}",
+        child_id,
+        stdout_log.display(),
+        stderr_log.display()
+    ));
+    emit_desktop_login_progress(progress, "ready", Some(100.0), None, None);
+    Ok(child)
+}
+
+fn check_desktop_auth_helper_started(
+    child: &mut std::process::Child,
+    user_data_dir: &Path,
+) -> Result<(), String> {
     std::thread::sleep(Duration::from_millis(300));
     if let Some(status) = child
         .try_wait()
         .map_err(|e| format!("检查 Claude 授权窗口进程失败: {}", e))?
     {
-        let stderr = fs::read_to_string(&stderr_log).unwrap_or_default();
-        let stdout = fs::read_to_string(&stdout_log).unwrap_or_default();
-        let detail = [stderr.trim(), stdout.trim()]
+        let detail = ["stderr", "stdout"]
             .into_iter()
-            .filter(|value| !value.is_empty())
+            .filter_map(|stream| {
+                let mut file = fs::File::open(
+                    user_data_dir.join(format!("claude_desktop_auth_helper.{stream}.log")),
+                )
+                .ok()?;
+                let len = file.metadata().ok()?.len();
+                let (text, _) =
+                    logger::read_log_tail_lines(&mut file, len, 12, len.saturating_sub(4096))
+                        .ok()?;
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
             .collect::<Vec<_>>()
             .join("\n");
         return Err(format!(
@@ -177,98 +251,107 @@ fn launch_platform_desktop_auth_helper_with_args_and_progress(
             }
         ));
     }
-    logger::log_info(&format!(
-        "[Claude Auth] helper 已启动: pid={}, stdout={}, stderr={}",
-        child_id,
-        stdout_log.display(),
-        stderr_log.display()
-    ));
-    emit_desktop_login_progress(progress, "ready", Some(100.0), None, None);
-    Ok(child_id)
+    Ok(())
+}
+
+fn terminate_desktop_auth_helper(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        if pid > 0 {
+            // Only the tracked helper, never the parent process group.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("taskkill");
+        command
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x08000000);
+        if let Err(error) = crate::modules::process_timeout::output_with_timeout(
+            &mut command,
+            Duration::from_secs(1),
+        ) {
+            logger::log_warn(&format!("[Claude Auth] helper stop failed: {error}"));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn terminate_desktop_auth_helper(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    let _ = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status();
-}
+fn collect_claude_desktop_main_pids() -> Result<Vec<u32>, String> {
+    use crate::modules::process::macos_process_executable;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-#[cfg(target_os = "windows")]
-fn terminate_desktop_auth_helper(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(0x08000000)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn terminate_desktop_auth_helper(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    let _ = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status();
-}
-
-#[cfg(target_os = "macos")]
-fn is_claude_desktop_running() -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", "Claude"])
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid="])
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "macos")]
-fn collect_claude_desktop_main_pids() -> Vec<u32> {
-    let output = std::process::Command::new("pgrep")
-        .args(["-x", "Claude"])
-        .output();
-    let mut pids = output
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|stdout| {
-            stdout
-                .lines()
-                .filter_map(|line| line.trim().parse::<u32>().ok())
-                .filter(|pid| *pid != 0)
-                .collect::<Vec<_>>()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("ps: {}", output.status));
+    }
+    let candidates: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|pid| {
+            macos_process_executable(*pid)
+                .is_some_and(|exe| exe.to_ascii_lowercase().ends_with(".app/contents/macos/claude"))
         })
-        .unwrap_or_default();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
+        .map(Pid::from_u32)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
 
-#[cfg(target_os = "macos")]
-fn force_kill_claude_desktop_main_processes() {
-    let pids = collect_claude_desktop_main_pids();
-    if pids.is_empty() {
-        return;
+    let default_dir = get_default_claude_desktop_user_data_dir()?;
+    let default_dir = std::fs::canonicalize(&default_dir).unwrap_or(default_dir);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&candidates),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+
+    let mut pids = Vec::new();
+    for pid in candidates {
+        let Some(process) = system.process(pid) else {
+            continue;
+        };
+        let cmd = process.cmd();
+        if cmd.is_empty() {
+            return Err(format!("[Claude] unable to read arguments for PID {pid}"));
+        }
+        let mut args = cmd.iter().skip(1).map(|arg| arg.to_string_lossy());
+        let mut profile = None;
+        let mut helper = false;
+        while let Some(arg) = args.next() {
+            match arg.as_ref() {
+                "--" => break,
+                "--type" => helper = true,
+                "--user-data-dir" => profile = args.next().map(|dir| dir.into_owned()),
+                _ if arg.starts_with("--type=") => helper = true,
+                _ => {
+                    if let Some(dir) = arg.strip_prefix("--user-data-dir=") {
+                        profile = Some(dir.to_owned());
+                    }
+                }
+            }
+        }
+        if helper {
+            continue;
+        }
+        if let Some(dir) = profile.filter(|dir| !dir.is_empty()) {
+            let dir = std::path::PathBuf::from(dir);
+            if std::fs::canonicalize(&dir).unwrap_or(dir) != default_dir {
+                continue;
+            }
+        }
+        pids.push(pid.as_u32());
     }
-    logger::log_warn(&format!(
-        "[Claude] force killing main processes before profile write: {}",
-        crate::modules::process::summarize_pid_list_for_log(&pids)
-    ));
-    for pid in pids {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .output();
-    }
+    Ok(pids)
 }
 
 #[cfg(target_os = "windows")]
@@ -287,47 +370,43 @@ fn is_claude_desktop_running() -> bool {
 
 #[cfg(target_os = "macos")]
 fn quit_claude_desktop_for_profile_write() -> Result<(), String> {
-    if !is_claude_desktop_running() {
+    let pids = collect_claude_desktop_main_pids()?;
+    if pids.is_empty() {
         return Ok(());
     }
     logger::log_info("[Claude] closing Claude before profile write");
-    let _ = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            &format!(
-                "tell application id \"{}\" to quit",
-                CLAUDE_DESKTOP_BUNDLE_ID_MACOS
-            ),
-        ])
-        .output();
+    for pid in pids {
+        if !crate::modules::process::request_desktop_graceful_close(pid, "Claude") {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .output();
+        }
+    }
     for _ in 0..40 {
-        if !is_claude_desktop_running() {
+        if collect_claude_desktop_main_pids()?.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(300));
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
-    if let Ok(target_dir) = get_default_claude_desktop_user_data_dir() {
-        let target_dir = target_dir.to_string_lossy().to_string();
-        if let Err(error) = crate::modules::claude_instance::close_claude(&[target_dir], 8) {
-            logger::log_warn(&format!(
-                "[Claude] managed close before profile write failed: {}",
-                error
-            ));
+    for pid in collect_claude_desktop_main_pids()? {
+        let _ = crate::modules::process::close_pid(pid, 8);
+    }
+    let remaining_pids = collect_claude_desktop_main_pids()?;
+    if !remaining_pids.is_empty() {
+        logger::log_warn(&format!(
+            "[Claude] force killing default main processes before profile write: {}",
+            crate::modules::process::summarize_pid_list_for_log(&remaining_pids)
+        ));
+        for pid in remaining_pids {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .output();
         }
     }
-    for _ in 0..24 {
-        if !is_claude_desktop_running() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-
-    force_kill_claude_desktop_main_processes();
     for _ in 0..20 {
-        if !is_claude_desktop_running() {
+        if collect_claude_desktop_main_pids()?.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(500));
             return Ok(());
         }
@@ -381,14 +460,29 @@ fn quit_claude_desktop_for_profile_write() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn launch_default_claude_desktop() -> Result<(), String> {
-    std::process::Command::new("open")
-        .args(["-b", CLAUDE_DESKTOP_BUNDLE_ID_MACOS])
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to launch Claude Desktop: {}", e))
+    // 默认客户端按 bundle ID 交给 LaunchServices；open 启动成功仍可能找不到应用。
+    let output = crate::modules::process_timeout::output_with_timeout(
+        std::process::Command::new("open").args(["-b", CLAUDE_DESKTOP_BUNDLE_ID_MACOS]),
+        Duration::from_secs(10),
+    )
+    .map_err(|error| format!("Failed to launch Claude Desktop: {error}"))?;
+    check_claude_open_result(output)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn check_claude_open_result(output: std::process::Output) -> Result<(), String> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "Failed to launch Claude Desktop ({}): {}",
+        output.status,
+        reason.trim()
+    ))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn launch_default_claude_desktop() -> Result<(), String> {
     let pid = crate::modules::claude_instance::start_claude_default_with_args_with_new_window(
         &[],
@@ -401,7 +495,7 @@ fn launch_default_claude_desktop() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn launch_default_claude_desktop() -> Result<(), String> {
     Err("APP_PATH_NOT_FOUND:claude".to_string())
 }
@@ -429,6 +523,7 @@ fn import_desktop_profile_snapshot(
     let now = now_ts_ms();
     let desktop_profile = desktop_profile_metadata_json(&metadata, &snapshot_dir, now);
     let mut account = ClaudeAccount {
+        last_switched_at: None,
         id: id.clone(),
         email: label,
         auth_mode: ClaudeAuthMode::DesktopOAuth,
@@ -517,14 +612,18 @@ fn import_desktop_profile_snapshot(
 
 pub fn import_cli_from_local() -> Result<ClaudeAccount, String> {
     let config_dir = get_default_claude_code_config_dir()?;
-    let credentials_raw = read_claude_code_credentials(&config_dir);
+    import_cli_from_config_dir(&config_dir)
+}
+
+pub fn import_cli_from_config_dir(config_dir: &Path) -> Result<ClaudeAccount, String> {
+    let credentials_raw = read_claude_code_credentials(config_dir);
     if credentials_oauth(&credentials_raw).is_none() {
         return Err(
             "未找到本机 Claude Code 登录信息，请先在 Claude Code 完成 OAuth 登录。".to_string(),
         );
     }
 
-    let config_path = get_claude_code_global_config_path(&config_dir)?;
+    let config_path = get_claude_code_global_config_path(config_dir)?;
     let config_raw = read_config_file(&config_path)?
         .ok_or_else(|| format!("未找到本机 Claude Code 配置文件: {}", config_path.display()))?;
     if config_oauth_account(&config_raw).is_none() {
@@ -540,6 +639,20 @@ pub fn sync_cli_account_from_config_dir_if_same(
     account_id: &str,
     config_dir: &Path,
 ) -> Result<Option<ClaudeAccount>, String> {
+    sync_cli_account_from_config_dir(
+        account_id,
+        config_dir,
+        CliCredentialSource::Explicit,
+        read_claude_code_credentials_for_sync,
+    )
+}
+
+fn sync_cli_account_from_config_dir(
+    account_id: &str,
+    config_dir: &Path,
+    source: CliCredentialSource<'_>,
+    read_credentials: impl FnOnce(&Path) -> Result<Value, String>,
+) -> Result<Option<ClaudeAccount>, String> {
     let existing = load_account(account_id).ok_or_else(|| "Claude 账号不存在".to_string())?;
     if !matches!(
         existing.auth_mode,
@@ -548,7 +661,19 @@ pub fn sync_cli_account_from_config_dir_if_same(
         return Ok(None);
     }
 
-    let credentials_raw = read_claude_code_credentials_for_sync(config_dir)?;
+    let verified_config = if source != CliCredentialSource::Explicit {
+        let config_path = get_claude_code_global_config_path(config_dir)?;
+        let Some(config) = read_config_file(&config_path)? else {
+            return Ok(None);
+        };
+        if !source.matches_account(&existing, &config) {
+            return Ok(None);
+        }
+        Some(config)
+    } else {
+        None
+    };
+    let credentials_raw = read_credentials(config_dir)?;
     if credentials_oauth(&credentials_raw).is_none() {
         return Ok(None);
     }
@@ -571,7 +696,12 @@ pub fn sync_cli_account_from_config_dir_if_same(
     let Some(config_raw) = read_config_file(&config_path)? else {
         return Ok(None);
     };
-    if config_oauth_account(&config_raw).is_none() {
+    if config_oauth_account(&config_raw).is_none()
+        || verified_config.as_ref().is_some_and(|before| {
+            config_oauth_account(before) != config_oauth_account(&config_raw)
+                || !source.matches_account(&existing, &config_raw)
+        })
+    {
         return Ok(None);
     }
 
@@ -592,6 +722,18 @@ pub fn sync_cli_account_from_config_dir_if_same(
         return Ok(Some(existing));
     }
 
+    if let CliCredentialSource::BoundInstance(bound_default_dir) = source {
+        if !bound_cli_config_dirs(
+            &crate::modules::claude_instance::load_instance_store()?,
+            account_id,
+            bound_default_dir.map(Path::to_path_buf),
+        )
+        .contains(config_dir)
+        {
+            return Ok(None);
+        }
+    }
+
     logger::log_info(&format!(
         "[Claude CLI] 同步实例目录登录态到账号快照: account_id={}, config_dir={}",
         account_id,
@@ -604,7 +746,8 @@ pub fn sync_cli_account_from_config_dir_if_same(
             Some(current.clone()),
         )?;
         Ok(())
-    }).map(Some)
+    })
+    .map(Some)
 }
 
 pub fn start_desktop_login(
@@ -624,7 +767,7 @@ pub fn start_desktop_login(
     fs::create_dir_all(&user_data_dir)
         .map_err(|e| format!("创建 Claude 登录 profile 失败: {}", e))?;
     emit_desktop_login_progress(progress.as_ref(), "profile", Some(1.0), None, None);
-    let helper_pid = launch_platform_desktop_auth_helper_with_progress(
+    let helper = launch_platform_desktop_auth_helper_with_progress(
         &user_data_dir,
         &status_file,
         &export_file,
@@ -636,7 +779,8 @@ pub fn start_desktop_login(
         user_data_dir,
         status_file,
         export_file,
-        helper_pid: Some(helper_pid),
+        helper_pid: helper.lock().ok().map(|child| child.id()),
+        helper: Some(helper.clone()),
         expires_at: now_ts() + CLAUDE_DESKTOP_LOGIN_TIMEOUT_SECONDS,
         cancelled: false,
     };
@@ -650,7 +794,7 @@ pub fn complete_desktop_login(
 ) -> Result<ClaudeAccount, String> {
     let pending = get_pending_desktop_login_for(login_id)?;
     let export = wait_for_desktop_auth_export_logged_in(&pending.user_data_dir)?;
-    terminate_desktop_auth_helper(pending.helper_pid);
+    stop_desktop_login_helper(&pending);
     rewrite_desktop_cookies_with_exported_plaintext(&pending.user_data_dir, &export)?;
     let account =
         import_desktop_profile_snapshot(&pending.user_data_dir, account_name, "platform_login")?;
@@ -669,7 +813,7 @@ pub fn cancel_desktop_login(login_id: Option<&str>) -> Result<(), String> {
             .filter(|state| state.login_id == login_id);
         clear_pending_desktop_login_if_matches(&login_id);
         if let Some(state) = state {
-            terminate_desktop_auth_helper(state.helper_pid);
+            stop_desktop_login_helper(&state);
             let _ = remove_path_if_exists(&state.user_data_dir);
         }
         return Ok(());
@@ -680,7 +824,7 @@ pub fn cancel_desktop_login(login_id: Option<&str>) -> Result<(), String> {
         .ok()
         .and_then(|guard| guard.as_ref().cloned())
     {
-        terminate_desktop_auth_helper(state.helper_pid);
+        stop_desktop_login_helper(&state);
         let _ = remove_path_if_exists(&state.user_data_dir);
     }
     set_pending_desktop_login(None);
@@ -702,7 +846,7 @@ pub fn open_desktop_verification_window(account_id: &str) -> Result<(), String> 
     let status_file = profile_dir.join("claude_desktop_verification_status.json");
     let export_file = desktop_auth_export_path(&profile_dir);
     let _ = remove_path_if_exists(&status_file);
-    let helper_pid = launch_platform_desktop_auth_helper_with_args(
+    let helper = launch_platform_desktop_auth_helper_with_args(
         &profile_dir,
         &status_file,
         &export_file,
@@ -711,7 +855,8 @@ pub fn open_desktop_verification_window(account_id: &str) -> Result<(), String> 
     )?;
     logger::log_info(&format!(
         "[Claude Auth] verification helper 已启动: account_id={}, pid={}",
-        account_id, helper_pid
+        account_id,
+        helper.lock().map_err(|e| e.to_string())?.id()
     ));
     Ok(())
 }
@@ -1104,323 +1249,87 @@ fn is_desktop_oauth_json_import(value: &Value) -> bool {
         .is_some()
 }
 
-pub fn import_from_json(json_content: &str) -> Result<Vec<ClaudeAccount>, String> {
+#[derive(Serialize)]
+pub struct ClaudeJsonImportResult {
+    pub imported: Vec<ClaudeAccount>,
+    pub failed: Vec<ClaudeJsonImportFailure>,
+}
+
+#[derive(Serialize)]
+pub struct ClaudeJsonImportFailure {
+    pub index: usize,
+    pub error: String,
+}
+
+pub fn import_from_json(json_content: &str) -> Result<ClaudeJsonImportResult, String> {
     let value: Value =
         serde_json::from_str(json_content).map_err(|e| format!("解析 JSON 失败: {}", e))?;
-    if let Some(arr) = value.as_array() {
-        return arr.iter().map(parse_import_item).collect();
-    }
-    if let Some(arr) = value.get("accounts").and_then(|item| item.as_array()) {
-        return arr.iter().map(parse_import_item).collect();
-    }
-    Ok(vec![parse_import_item(&value)?])
-}
-
-pub fn start_oauth_login() -> Result<ClaudeOAuthStartResponse, String> {
-    let login_id = generate_random_url_token(18);
-    let state = generate_random_url_token(32);
-    let code_verifier = generate_random_url_token(32);
-    let code_challenge = generate_pkce_challenge(&code_verifier);
-    let auth_url = build_oauth_authorize_url(&state, &code_challenge)?;
-    let pending = PendingClaudeOAuthState {
-        login_id,
-        state,
-        code_verifier,
-        auth_url,
-        expires_at: now_ts() + CLAUDE_OAUTH_TIMEOUT_SECONDS,
-        cancelled: false,
-    };
-    set_pending_oauth_login(Some(pending.clone()));
-    Ok(to_oauth_start_response(&pending))
-}
-
-pub fn cancel_oauth_login(login_id: Option<&str>) -> Result<(), String> {
-    if let Some(login_id) = login_id.and_then(|value| normalize_non_empty(Some(value))) {
-        clear_pending_oauth_login_if_matches(&login_id);
-        return Ok(());
-    }
-    set_pending_oauth_login(None);
-    Ok(())
-}
-
-async fn exchange_oauth_code_for_tokens(
-    state: &PendingClaudeOAuthState,
-    code: &str,
-) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-    let resp = client
-        .post(CLAUDE_OAUTH_TOKEN_URL)
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT, "application/json, text/plain, */*")
-        .header(USER_AGENT, "antigravity-cockpit-tools")
-        .json(&json!({
-            "grant_type": "authorization_code",
-            "client_id": CLAUDE_OAUTH_CLIENT_ID,
-            "code": code,
-            "redirect_uri": CLAUDE_OAUTH_MANUAL_REDIRECT_URL,
-            "code_verifier": state.code_verifier,
-            "state": state.state,
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("交换 Claude OAuth token 失败: {}", e))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取 Claude OAuth token 响应失败: {}", e))?;
-    if !status.is_success() {
-        return Err(format!(
-            "交换 Claude OAuth token 失败: HTTP {} {}",
-            status, body
-        ));
-    }
-    serde_json::from_str(&body).map_err(|e| format!("解析 Claude OAuth token 响应失败: {}", e))
-}
-
-async fn request_oauth_profile(access_token: &str) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-    let resp = client
-        .get(CLAUDE_OAUTH_PROFILE_URL)
-        .header(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", access_token))
-                .map_err(|e| format!("构造 Claude profile Authorization 失败: {}", e))?,
-        )
-        .header(CONTENT_TYPE, "application/json")
-        .header(USER_AGENT, "antigravity-cockpit-tools")
-        .send()
-        .await
-        .map_err(|e| format!("请求 Claude OAuth profile 失败: {}", e))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取 Claude OAuth profile 响应失败: {}", e))?;
-    if !status.is_success() {
-        return Err(format!(
-            "请求 Claude OAuth profile 失败: HTTP {} {}",
-            status, body
-        ));
-    }
-    serde_json::from_str(&body).map_err(|e| format!("解析 Claude OAuth profile 响应失败: {}", e))
-}
-
-fn split_scope_string(scope: Option<String>) -> Vec<String> {
-    scope
-        .map(|value| {
-            value
-                .split_whitespace()
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .filter(|items| !items.is_empty())
-        .unwrap_or_else(|| {
-            CLAUDE_OAUTH_SCOPES
-                .iter()
-                .map(|item| item.to_string())
-                .collect()
-        })
-}
-
-fn insert_string_if_present(
-    object: &mut serde_json::Map<String, Value>,
-    key: &str,
-    value: Option<String>,
-) {
-    if let Some(value) = value.and_then(|item| normalize_non_empty(Some(item.as_str()))) {
-        object.insert(key.to_string(), Value::String(value));
-    }
-}
-
-fn insert_bool_if_present(
-    object: &mut serde_json::Map<String, Value>,
-    key: &str,
-    value: Option<bool>,
-) {
-    if let Some(value) = value {
-        object.insert(key.to_string(), Value::Bool(value));
-    }
-}
-
-fn first_string(candidates: Vec<Option<String>>) -> Option<String> {
-    candidates
-        .into_iter()
-        .flatten()
-        .find_map(|value| normalize_non_empty(Some(value.as_str())))
-}
-
-fn subscription_type_from_profile(profile: Option<&Value>) -> Option<String> {
-    // 对齐官方 oauth/profile 分支，只识别 4 个枚举：claude_max / claude_pro / claude_enterprise / claude_team。
-    // 其它取值一律返回 None，避免产出多余原值。
-    match read_string_path(profile?, &["organization", "organization_type"])?.as_str() {
-        "claude_max" => Some("Max".to_string()),
-        "claude_pro" => Some("Pro".to_string()),
-        "claude_enterprise" => Some("Enterprise".to_string()),
-        "claude_team" => Some("Team".to_string()),
-        _ => None,
-    }
-}
-
-fn build_oauth_snapshots(
-    token_response: &Value,
-    profile: Option<&Value>,
-    email_hint: Option<&str>,
-) -> Result<(Value, Value), String> {
-    let access_token = read_string_path(token_response, &["access_token"])
-        .ok_or_else(|| "Claude OAuth 响应缺少 access_token".to_string())?;
-    let refresh_token = read_string_path(token_response, &["refresh_token"]);
-    let expires_in = read_i64_value(token_response.get("expires_in")).unwrap_or(3600);
-    let scopes = split_scope_string(read_string_path(token_response, &["scope"]));
-
-    let account_uuid = first_string(vec![
-        profile.and_then(|value| read_string_path(value, &["account", "uuid"])),
-        read_string_path(token_response, &["account", "uuid"]),
-    ]);
-    let email = first_string(vec![
-        profile.and_then(|value| read_string_path(value, &["account", "email"])),
-        profile.and_then(|value| read_string_path(value, &["account", "email_address"])),
-        read_string_path(token_response, &["account", "email_address"]),
-        email_hint.and_then(|value| normalize_non_empty(Some(value))),
-    ])
-    .ok_or_else(|| "无法从 Claude OAuth 响应识别邮箱，请填写邮箱后重试".to_string())?;
-    let organization_uuid = first_string(vec![
-        profile.and_then(|value| read_string_path(value, &["organization", "uuid"])),
-        read_string_path(token_response, &["organization", "uuid"]),
-    ]);
-    let organization_name = first_string(vec![
-        profile.and_then(|value| read_string_path(value, &["organization", "name"])),
-        profile.and_then(|value| read_string_path(value, &["organization", "display_name"])),
-        read_string_path(token_response, &["organization", "name"]),
-    ]);
-    let display_name =
-        profile.and_then(|value| read_string_path(value, &["account", "display_name"]));
-    let avatar_url = first_string(vec![
-        profile.and_then(|value| read_string_path(value, &["account", "avatar_url"])),
-        profile.and_then(|value| read_string_path(value, &["account", "avatarUrl"])),
-        read_string_path(token_response, &["account", "avatar_url"]),
-    ]);
-    let account_created_at =
-        profile.and_then(|value| read_string_path(value, &["account", "created_at"]));
-    let organization_type =
-        profile.and_then(|value| read_string_path(value, &["organization", "organization_type"]));
-    let billing_type =
-        profile.and_then(|value| read_string_path(value, &["organization", "billing_type"]));
-    let rate_limit_tier =
-        profile.and_then(|value| read_string_path(value, &["organization", "rate_limit_tier"]));
-    let subscription_created_at = profile
-        .and_then(|value| read_string_path(value, &["organization", "subscription_created_at"]));
-    let has_extra_usage_enabled = profile.and_then(|value| {
-        read_bool_value(value.get("organization")?.get("has_extra_usage_enabled"))
-    });
-    let subscription_type = subscription_type_from_profile(profile);
-
-    let mut credentials_oauth = serde_json::Map::new();
-    credentials_oauth.insert("accessToken".to_string(), Value::String(access_token));
-    if let Some(refresh_token) = refresh_token {
-        credentials_oauth.insert("refreshToken".to_string(), Value::String(refresh_token));
-    }
-    credentials_oauth.insert(
-        "expiresAt".to_string(),
-        Value::Number(serde_json::Number::from(now_ts_ms() + expires_in * 1000)),
-    );
-    credentials_oauth.insert(
-        "scopes".to_string(),
-        Value::Array(scopes.into_iter().map(Value::String).collect()),
-    );
-    credentials_oauth.insert(
-        "subscriptionType".to_string(),
-        subscription_type
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    credentials_oauth.insert(
-        "rateLimitTier".to_string(),
-        rate_limit_tier
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    if let Some(profile) = profile {
-        credentials_oauth.insert("profile".to_string(), profile.clone());
-    }
-
-    let mut oauth_account = serde_json::Map::new();
-    insert_string_if_present(&mut oauth_account, "accountUuid", account_uuid);
-    oauth_account.insert("emailAddress".to_string(), Value::String(email));
-    insert_string_if_present(&mut oauth_account, "organizationUuid", organization_uuid);
-    insert_string_if_present(&mut oauth_account, "organizationName", organization_name);
-    insert_string_if_present(&mut oauth_account, "displayName", display_name);
-    insert_string_if_present(&mut oauth_account, "avatarUrl", avatar_url);
-    insert_bool_if_present(
-        &mut oauth_account,
-        "hasExtraUsageEnabled",
-        has_extra_usage_enabled,
-    );
-    insert_string_if_present(&mut oauth_account, "billingType", billing_type);
-    insert_string_if_present(&mut oauth_account, "organizationType", organization_type);
-    insert_string_if_present(&mut oauth_account, "accountCreatedAt", account_created_at);
-    insert_string_if_present(
-        &mut oauth_account,
-        "subscriptionCreatedAt",
-        subscription_created_at,
-    );
-    insert_string_if_present(&mut oauth_account, "subscriptionType", subscription_type);
-    insert_string_if_present(&mut oauth_account, "rateLimitTier", rate_limit_tier);
-
-    let credentials = Value::Object(
-        [(
-            "claudeAiOauth".to_string(),
-            Value::Object(credentials_oauth),
-        )]
-        .into_iter()
-        .collect(),
-    );
-    let config = json!({
-        "oauthAccount": Value::Object(oauth_account),
-        "hasCompletedOnboarding": true,
-    });
-    Ok((credentials, config))
-}
-
-pub async fn complete_oauth_login(
-    login_id: &str,
-    callback_or_code: &str,
-    email_hint: Option<&str>,
-) -> Result<ClaudeAccount, String> {
-    let pending = get_pending_oauth_login_for(login_id)?;
-    let (code, callback_state) = parse_oauth_callback_input(callback_or_code)?;
-    if let Some(callback_state) = callback_state {
-        if callback_state != pending.state {
-            return Err("Claude OAuth 回调 state 不匹配，请重新开始授权".to_string());
+    let items = value
+        .as_array()
+        .or_else(|| value.get("accounts").and_then(Value::as_array))
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&value));
+    let mut imported = Vec::new();
+    let mut failed = Vec::new();
+    // Each successful row is already committed by parse_import_item.
+    for (index, item) in items.iter().enumerate() {
+        match parse_import_item(item) {
+            Ok(account) => imported.push(account),
+            Err(error) => failed.push(ClaudeJsonImportFailure { index, error }),
         }
     }
-    let token_response = exchange_oauth_code_for_tokens(&pending, &code).await?;
-    let access_token = read_string_path(&token_response, &["access_token"])
-        .ok_or_else(|| "Claude OAuth 响应缺少 access_token".to_string())?;
-    let profile = match request_oauth_profile(&access_token).await {
-        Ok(profile) => Some(profile),
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Claude OAuth] 获取 profile 失败，将尝试使用 token 响应或邮箱兜底: {}",
-                error
-            ));
-            None
+    Ok(ClaudeJsonImportResult { imported, failed })
+}
+
+#[cfg(test)]
+#[test]
+fn claude_json_import_keeps_saved_rows_and_continues_after_a_bad_key() {
+    const CHILD: &str = "COCKPIT_TEST_CLAUDE_JSON_IMPORT_DIR";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            child.creation_flags(0x08000000);
         }
+        let output = child
+            .arg("claude_json_import_keeps_saved_rows_and_continues_after_a_bad_key")
+            .env(CHILD, root.path())
+            .env("COCKPIT_TOOLS_TEST_DATA_DIR", root.path())
+            .env("COCKPIT_TOOLS_DATA_DIR", root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}", String::from_utf8_lossy(&output.stderr)
+        );
+        return;
     };
-    let (credentials, config) =
-        build_oauth_snapshots(&token_response, profile.as_ref(), email_hint)?;
-    let account = upsert_account_from_snapshots(credentials, config)?;
-    clear_pending_oauth_login_if_matches(login_id);
-    Ok(account)
+    assert_eq!(get_data_dir().unwrap(), PathBuf::from(root));
+    let rows = json!([
+        {"auth_mode": "api_key", "api_key": "sk-ant-fixture-a"},
+        {"auth_mode": "api_key", "api_key": ""},
+        {"auth_mode": "api_key", "api_key": "sk-ant-fixture-b"}
+    ]);
+    for payload in [rows.clone(), json!({"accounts": rows})] {
+        let result = import_from_json(&payload.to_string()).unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].index, 1);
+        assert!(result.failed[0].error.contains("API Key"));
+        assert_eq!(result.imported.len(), 2);
+        let index = load_index().unwrap();
+        assert_eq!(index.accounts.len(), 2);
+        for account in result.imported {
+            assert!(index.accounts.iter().any(|item| item.id == account.id));
+            assert_eq!(load_account_file(&account.id).unwrap().api_key, account.api_key);
+        }
+    }
+    let rejected = import_from_json(r#"{"auth_mode":"desktop_oauth"}"#).unwrap();
+    assert!(rejected.imported.is_empty());
+    assert_eq!(rejected.failed.len(), 1);
+    assert!(import_from_json("not JSON").is_err());
 }
 
 fn first_string_path_candidates(value: Option<&Value>, paths: &[&[&str]]) -> Option<String> {
@@ -1544,145 +1453,6 @@ fn plan_from_capability_list(caps: &[String], is_enterprise: bool) -> Option<Str
     None
 }
 
-/// 是否企业版：对齐官方 oauth/profile 分支，看 organization.organization_type === "claude_enterprise"。
-fn is_enterprise_from_profile(profile: &Value) -> bool {
-    let Some(endpoints) = profile.get("endpoints") else {
-        return false;
-    };
-    let direct_paths: &[&[&str]] = &[
-        &["accountProfile", "organization", "organization_type"],
-        &["account", "organization", "organization_type"],
-        &[
-            "bootstrapAppStart",
-            "activeOrganization",
-            "organization_type",
-        ],
-        &[
-            "bootstrapAppStart",
-            "active_organization",
-            "organization_type",
-        ],
-        &["bootstrapAppStart", "organization", "organization_type"],
-    ];
-    for path in direct_paths {
-        if let Some(value) = read_string_path(endpoints, path) {
-            if value.eq_ignore_ascii_case("claude_enterprise") {
-                return true;
-            }
-        }
-    }
-    let memberships_paths: &[&[&str]] = &[
-        &["bootstrapAppStart", "account", "memberships"],
-        &["accountProfile", "account", "memberships"],
-        &["account", "account", "memberships"],
-        &["account", "memberships"],
-    ];
-    for path in memberships_paths {
-        let mut current = endpoints;
-        let mut ok = true;
-        for key in *path {
-            match current.get(*key) {
-                Some(next) => current = next,
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            continue;
-        }
-        let Some(memberships) = current.as_array() else {
-            continue;
-        };
-        for membership in memberships {
-            if let Some(org_type) = membership
-                .get("organization")
-                .and_then(|org| read_string_path(org, &["organization_type"]))
-            {
-                if org_type.eq_ignore_ascii_case("claude_enterprise") {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn infer_desktop_plan_from_capabilities(profile: &Value) -> Option<String> {
-    let endpoints = profile.get("endpoints")?;
-    let is_enterprise = is_enterprise_from_profile(profile);
-
-    // 1) accountProfile.organization.capabilities
-    let direct_paths: &[&[&str]] = &[
-        &["accountProfile", "organization", "capabilities"],
-        &["account", "organization", "capabilities"],
-        &["bootstrapAppStart", "activeOrganization", "capabilities"],
-        &["bootstrapAppStart", "active_organization", "capabilities"],
-        &["bootstrapAppStart", "organization", "capabilities"],
-    ];
-    for path in direct_paths {
-        let mut current = endpoints;
-        let mut ok = true;
-        for key in *path {
-            match current.get(*key) {
-                Some(next) => current = next,
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            let caps = capability_strings(Some(current));
-            if let Some(plan) = plan_from_capability_list(&caps, is_enterprise) {
-                return Some(plan);
-            }
-        }
-    }
-
-    // 2) bootstrapAppStart.account.memberships[*].organization.capabilities
-    let memberships_paths: &[&[&str]] = &[
-        &["bootstrapAppStart", "account", "memberships"],
-        &["accountProfile", "account", "memberships"],
-        &["account", "account", "memberships"],
-        &["account", "memberships"],
-    ];
-    for path in memberships_paths {
-        let mut current = endpoints;
-        let mut ok = true;
-        for key in *path {
-            match current.get(*key) {
-                Some(next) => current = next,
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            continue;
-        }
-        let Some(memberships) = current.as_array() else {
-            continue;
-        };
-        let mut all_caps: Vec<String> = Vec::new();
-        for membership in memberships {
-            let caps = capability_strings(
-                membership
-                    .get("organization")
-                    .and_then(|org| org.get("capabilities")),
-            );
-            all_caps.extend(caps);
-        }
-        if let Some(plan) = plan_from_capability_list(&all_caps, is_enterprise) {
-            return Some(plan);
-        }
-    }
-
-    None
-}
-
 fn is_desktop_plan_placeholder(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -1699,103 +1469,94 @@ fn normalize_desktop_usage_percentage(value: f64) -> i32 {
     clamp_percentage(Some(scaled))
 }
 
-/// Claude Web 近期 `/api/organizations/:org/usage` 返回 `limits[]`，
-/// 不再只返回 five_hour / seven_day 这些固定字段。按官方客户端
-/// `plan-usage` 的 schema 将 session、weekly 以及 extra_usage 映射到
-/// 现有账号模型，同时保留原始响应便于后续扩展。
-fn official_usage_limits_to_quota(raw: &Value) -> Option<ClaudeQuota> {
-    let limits = raw.get("limits").and_then(Value::as_array)?;
-    let mut five_hour_percentage = None;
-    let mut five_hour_reset_time = None;
-    let mut seven_day_percentage = None;
-    let mut seven_day_reset_time = None;
-    let mut seven_day_sonnet_percentage = None;
-    let mut seven_day_sonnet_reset_time = None;
+#[derive(Default)]
+struct ParsedUsageLimits {
+    five_hour_percentage: Option<i32>,
+    five_hour_reset_time: Option<i64>,
+    seven_day_percentage: Option<i32>,
+    seven_day_reset_time: Option<i64>,
+    seven_day_sonnet_percentage: Option<i32>,
+    seven_day_sonnet_reset_time: Option<i64>,
+    has_limits_array: bool,
+}
+
+/// Claude Web 近期 `/api/organizations/:org/usage` 与 `/api/oauth/usage` 会返回 `limits[]`
+/// （常用于下发 `weekly_scoped` 模型专属限额，如 Fable / Opus / Sonnet，同时保留顶层
+/// `five_hour` / `seven_day` 汇总窗口）。仅提取无 surface 限定且作用域匹配的窗口，并与
+/// 顶层字段合并，避免子模型限额覆盖全模型周限额或丢弃顶层 5 小时窗口。
+fn parse_official_usage_limits(raw: &Value) -> ParsedUsageLimits {
+    let Some(limits) = raw.get("limits").and_then(Value::as_array) else {
+        return ParsedUsageLimits::default();
+    };
+    let mut parsed = ParsedUsageLimits {
+        has_limits_array: true,
+        ..ParsedUsageLimits::default()
+    };
 
     for limit in limits {
         let Some(object) = limit.as_object() else {
             continue;
         };
+        let scope = object.get("scope").and_then(Value::as_object);
+        // Surface-scoped sub-limits (e.g. claude_code) must not overwrite account-wide windows.
+        if scope
+            .and_then(|s| s.get("surface"))
+            .is_some_and(|v| !v.is_null())
+        {
+            continue;
+        }
+
+        let Some(percent_raw) = read_f64_value(object.get("percent")) else {
+            continue;
+        };
+        if !percent_raw.is_finite() || percent_raw < 0.0 {
+            continue;
+        }
+        // `limits[].percent` is always on a 0..100 percentage scale.
+        let percent = clamp_percentage(Some(percent_raw));
+        let reset_time = parse_reset_seconds(object.get("resets_at"));
+
         let kind = object
             .get("kind")
-            .and_then(|value| value.as_str())
+            .and_then(Value::as_str)
             .unwrap_or_default()
             .to_ascii_lowercase();
         let group = object
             .get("group")
-            .and_then(|value| value.as_str())
+            .and_then(Value::as_str)
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let percent = read_f64_value(object.get("percent"));
-        let reset_time = parse_reset_seconds(object.get("resets_at"));
-        let product_name = object
-            .get("scope")
-            .and_then(|scope| scope.as_object())
-            .and_then(|scope| scope.get("model").or_else(|| scope.get("surface")))
-            .and_then(|model| model.get("display_name"))
-            .and_then(|value| value.as_str())
+        let model_obj = scope
+            .and_then(|s| s.get("model"))
+            .filter(|v| !v.is_null());
+        let has_model_scope = model_obj.is_some();
+        let model_name = model_obj
+            .and_then(|model| model.get("display_name").or_else(|| model.get("id")))
+            .and_then(Value::as_str)
             .unwrap_or_default()
             .to_ascii_lowercase();
 
-        if kind == "session" || group == "session" {
-            if five_hour_percentage.is_none() {
-                five_hour_percentage = percent.map(normalize_desktop_usage_percentage);
-                five_hour_reset_time = reset_time;
+        if (kind == "session" || group == "session") && !has_model_scope {
+            if parsed.five_hour_percentage.is_none() {
+                parsed.five_hour_percentage = Some(percent);
+                parsed.five_hour_reset_time = reset_time;
             }
-        } else if group == "weekly" || kind == "weekly" {
-            if product_name.contains("sonnet") {
-                if seven_day_sonnet_percentage.is_none() {
-                    seven_day_sonnet_percentage = percent.map(normalize_desktop_usage_percentage);
-                    seven_day_sonnet_reset_time = reset_time;
+        } else if group == "weekly" || kind == "weekly" || kind == "weekly_scoped" {
+            if model_name.contains("sonnet") {
+                if parsed.seven_day_sonnet_percentage.is_none() {
+                    parsed.seven_day_sonnet_percentage = Some(percent);
+                    parsed.seven_day_sonnet_reset_time = reset_time;
                 }
-            } else if seven_day_percentage.is_none() {
-                seven_day_percentage = percent.map(normalize_desktop_usage_percentage);
-                seven_day_reset_time = reset_time;
+            } else if !has_model_scope && kind != "weekly_scoped" {
+                if parsed.seven_day_percentage.is_none() {
+                    parsed.seven_day_percentage = Some(percent);
+                    parsed.seven_day_reset_time = reset_time;
+                }
             }
         }
     }
 
-    let extra_usage = raw.get("extra_usage");
-    let extra_enabled = read_bool_value(extra_usage.and_then(|value| value.get("is_enabled")))
-        .unwrap_or(extra_usage.is_some());
-    let has_window = five_hour_percentage.is_some()
-        || seven_day_percentage.is_some()
-        || seven_day_sonnet_percentage.is_some();
-    if !has_window && !extra_enabled {
-        return None;
-    }
-
-    Some(ClaudeQuota {
-        five_hour_percentage: five_hour_percentage.unwrap_or(0),
-        five_hour_reset_time,
-        seven_day_percentage: seven_day_percentage.unwrap_or(0),
-        seven_day_reset_time,
-        seven_day_sonnet_percentage,
-        seven_day_sonnet_reset_time,
-        extra_usage_percentage: extra_enabled.then(|| {
-            read_f64_value(extra_usage.and_then(|value| value.get("utilization")))
-                .map(normalize_desktop_usage_percentage)
-                .unwrap_or(0)
-        }),
-        extra_usage_reset_time: parse_reset_seconds(
-            extra_usage.and_then(|value| value.get("resets_at")),
-        ),
-        extra_usage_used_cents: first_i64_path_candidates(
-            Some(raw),
-            &[
-                &["extra_usage", "used_credits"],
-                &["extra_usage", "used_cents"],
-            ],
-        ),
-        extra_usage_limit_cents: first_i64_path_candidates(
-            Some(raw),
-            &[
-                &["extra_usage", "monthly_limit"],
-                &["extra_usage", "limit_cents"],
-            ],
-        ),
-        raw_data: Some(raw.clone()),
-    })
+    parsed
 }
 
 fn quota_matches(left: &ClaudeQuota, right: &ClaudeQuota) -> bool {
@@ -1831,6 +1592,10 @@ fn slim_organization_object(org: &Value) -> Value {
         "organization_type",
         "rate_limit_tier",
         "capabilities",
+        "plan_display_name",
+        "planDisplayName",
+        "paidAccountTier",
+        "subscription_type",
     ] {
         if let Some(v) = obj.get(key) {
             slim.insert(key.to_string(), v.clone());
@@ -1856,6 +1621,9 @@ fn slim_account_object(value: &Value) -> Option<Value> {
         "uuid",
         "full_name",
         "display_name",
+        "paidAccountTier",
+        "planDisplayName",
+        "plan_display_name",
     ] {
         if let Some(v) = obj.get(key) {
             slim.insert(key.to_string(), v.clone());
@@ -1878,10 +1646,16 @@ fn slim_account_profile_payload(value: &Value) -> Option<Value> {
         "uuid",
         "full_name",
         "display_name",
+        "paidAccountTier",
+        "planDisplayName",
+        "plan_display_name",
     ] {
         if let Some(v) = obj.get(key) {
             slim.insert(key.to_string(), v.clone());
         }
+    }
+    if let Some(memberships) = obj.get("memberships").and_then(Value::as_array) {
+        slim.insert("memberships".to_string(), Value::Array(memberships.iter().map(slim_membership_entry).collect()));
     }
     if let Some(org) = obj.get("organization") {
         slim.insert("organization".to_string(), slim_organization_object(org));
@@ -1898,6 +1672,9 @@ fn slim_account_profile_payload(value: &Value) -> Option<Value> {
 fn slim_bootstrap_payload(value: &Value) -> Option<Value> {
     let obj = value.as_object()?;
     let mut slim = serde_json::Map::new();
+    for key in ["paidAccountTier", "planDisplayName", "plan_display_name"] {
+        if let Some(value) = obj.get(key) { slim.insert(key.to_string(), value.clone()); }
+    }
     for org_key in ["activeOrganization", "active_organization", "organization"] {
         if let Some(org) = obj.get(org_key) {
             slim.insert(org_key.to_string(), slim_organization_object(org));
@@ -1918,7 +1695,7 @@ fn slim_bootstrap_payload(value: &Value) -> Option<Value> {
 /// 生成可安全写入 claude_usage_raw / 导出的 webProfile 瘦身副本。
 fn slim_web_profile_for_storage(profile: &Value) -> Value {
     let mut slim = serde_json::Map::new();
-    for key in ["version", "fetchContext", "fetchedAt"] {
+    for key in ["version", "fetchContext", "fetchedAt", "lastActiveOrg"] {
         if let Some(v) = profile.get(key) {
             slim.insert(key.to_string(), v.clone());
         }
@@ -1961,212 +1738,134 @@ fn slim_web_profile_for_storage(profile: &Value) -> Value {
     Value::Object(slim)
 }
 
+fn resolve_usage_percentage_from_candidates(
+    root: &Value,
+    direct_percentage_paths: &[&[&str]],
+    legacy_ratio_paths: &[&[&str]],
+) -> Option<i32> {
+    if let Some(val) = first_f64_path_candidates(Some(root), direct_percentage_paths) {
+        return Some(clamp_percentage(Some(val)));
+    }
+    first_f64_path_candidates(Some(root), legacy_ratio_paths).map(normalize_desktop_usage_percentage)
+}
+
 fn desktop_web_usage_to_quota(profile: &Value) -> Option<ClaudeQuota> {
     let usage_root = profile
         .get("endpoints")
         .and_then(|value| value.get("organizationUsage"))
         .unwrap_or(profile);
-    if let Some(quota) = official_usage_limits_to_quota(usage_root) {
-        return Some(quota);
-    }
+    let limits_parsed = parse_official_usage_limits(usage_root);
 
-    let five_hour = first_f64_path_candidates(
-        Some(profile),
+    let top_five_hour = resolve_usage_percentage_from_candidates(
+        usage_root,
         &[
-            &["endpoints", "organizationUsage", "five_hour", "utilization"],
-            &["endpoints", "organizationUsage", "five_hour", "percentage"],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "five_hour",
-                "percent_used",
-            ],
-            &["endpoints", "organizationUsage", "fiveHour", "utilization"],
-            &["endpoints", "organizationUsage", "fiveHour", "percentage"],
-            &["endpoints", "organizationUsage", "fiveHour", "percentUsed"],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "usage",
-                "five_hour",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "usage",
-                "fiveHour",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "limits",
-                "five_hour",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "limits",
-                "fiveHour",
-                "utilization",
-            ],
-            &["endpoints", "organizationUsage", "five_hour_percentage"],
-            &["endpoints", "organizationUsage", "fiveHourPercentage"],
-            &["endpoints", "organizationUsage", "five_hour_utilization"],
-            &["endpoints", "organizationUsage", "fiveHourUtilization"],
-            &["endpoints", "organizationUsage", "five_hour_percent_used"],
-            &["endpoints", "organizationUsage", "fiveHourPercentUsed"],
+            &["five_hour", "utilization"],
+            &["five_hour", "percentage"],
+            &["usage", "five_hour", "utilization"],
+            &["limits", "five_hour", "utilization"],
+            &["five_hour_percentage"],
+            &["five_hour_utilization"],
+        ],
+        &[
+            &["five_hour", "percent_used"],
+            &["fiveHour", "utilization"],
+            &["fiveHour", "percentage"],
+            &["fiveHour", "percentUsed"],
+            &["usage", "fiveHour", "utilization"],
+            &["limits", "fiveHour", "utilization"],
+            &["fiveHourPercentage"],
+            &["fiveHourUtilization"],
+            &["five_hour_percent_used"],
+            &["fiveHourPercentUsed"],
         ],
     );
-    let seven_day = first_f64_path_candidates(
-        Some(profile),
+    let top_seven_day = resolve_usage_percentage_from_candidates(
+        usage_root,
         &[
-            &["endpoints", "organizationUsage", "seven_day", "utilization"],
-            &["endpoints", "organizationUsage", "seven_day", "percentage"],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "seven_day",
-                "percent_used",
-            ],
-            &["endpoints", "organizationUsage", "sevenDay", "utilization"],
-            &["endpoints", "organizationUsage", "sevenDay", "percentage"],
-            &["endpoints", "organizationUsage", "sevenDay", "percentUsed"],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "usage",
-                "seven_day",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "usage",
-                "sevenDay",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "limits",
-                "seven_day",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "limits",
-                "sevenDay",
-                "utilization",
-            ],
-            &["endpoints", "organizationUsage", "seven_day_percentage"],
-            &["endpoints", "organizationUsage", "sevenDayPercentage"],
-            &["endpoints", "organizationUsage", "seven_day_utilization"],
-            &["endpoints", "organizationUsage", "sevenDayUtilization"],
-            &["endpoints", "organizationUsage", "seven_day_percent_used"],
-            &["endpoints", "organizationUsage", "sevenDayPercentUsed"],
+            &["seven_day", "utilization"],
+            &["seven_day", "percentage"],
+            &["usage", "seven_day", "utilization"],
+            &["limits", "seven_day", "utilization"],
+            &["seven_day_percentage"],
+            &["seven_day_utilization"],
+        ],
+        &[
+            &["seven_day", "percent_used"],
+            &["sevenDay", "utilization"],
+            &["sevenDay", "percentage"],
+            &["sevenDay", "percentUsed"],
+            &["usage", "sevenDay", "utilization"],
+            &["limits", "sevenDay", "utilization"],
+            &["sevenDayPercentage"],
+            &["sevenDayUtilization"],
+            &["seven_day_percent_used"],
+            &["sevenDayPercentUsed"],
         ],
     );
-    let seven_day_sonnet = first_f64_path_candidates(
-        Some(profile),
+    let top_seven_day_sonnet = resolve_usage_percentage_from_candidates(
+        usage_root,
         &[
-            &[
-                "endpoints",
-                "organizationUsage",
-                "seven_day_sonnet",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "seven_day_sonnet",
-                "percentage",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "seven_day_sonnet",
-                "percent_used",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "sevenDaySonnet",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "sevenDaySonnet",
-                "percentage",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "sevenDaySonnet",
-                "percentUsed",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "seven_day_sonnet_percentage",
-            ],
-            &["endpoints", "organizationUsage", "sevenDaySonnetPercentage"],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "seven_day_sonnet_utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "sevenDaySonnetUtilization",
-            ],
+            &["seven_day_sonnet", "utilization"],
+            &["seven_day_sonnet", "percentage"],
+            &["seven_day_sonnet_percentage"],
+            &["seven_day_sonnet_utilization"],
+        ],
+        &[
+            &["seven_day_sonnet", "percent_used"],
+            &["sevenDaySonnet", "utilization"],
+            &["sevenDaySonnet", "percentage"],
+            &["sevenDaySonnet", "percentUsed"],
+            &["sevenDaySonnetPercentage"],
+            &["sevenDaySonnetUtilization"],
         ],
     );
-    if five_hour.is_none() && seven_day.is_none() && seven_day_sonnet.is_none() {
-        return None;
-    }
 
-    let extra_usage = first_f64_path_candidates(
-        Some(profile),
+    let five_hour = limits_parsed.five_hour_percentage.or(top_five_hour);
+    let seven_day = limits_parsed.seven_day_percentage.or(top_seven_day);
+    let seven_day_sonnet = limits_parsed
+        .seven_day_sonnet_percentage
+        .or(top_seven_day_sonnet);
+
+    let extra_usage_pct = first_f64_path_candidates(
+        Some(usage_root),
         &[
-            &[
-                "endpoints",
-                "organizationUsage",
-                "extra_usage",
-                "utilization",
-            ],
-            &[
-                "endpoints",
-                "organizationUsage",
-                "extraUsage",
-                "utilization",
-            ],
-            &["endpoints", "organizationUsage", "extra_usage_percentage"],
-            &["endpoints", "organizationUsage", "extraUsagePercentage"],
-            &["endpoints", "overageSpendLimit", "utilization"],
-            &["endpoints", "overageSpendLimit", "percentage"],
-            &["endpoints", "overageSpendLimit", "percent_used"],
-            &["endpoints", "overageSpendLimit", "percentUsed"],
+            &["extra_usage", "utilization"],
+            &["extra_usage_percentage"],
         ],
-    );
+    )
+    .map(|val| clamp_percentage(Some(val)))
+    .or_else(|| {
+        first_f64_path_candidates(
+            Some(usage_root),
+            &[
+                &["extraUsage", "utilization"],
+                &["extraUsagePercentage"],
+            ],
+        )
+        .map(normalize_desktop_usage_percentage)
+    })
+    .or_else(|| {
+        first_f64_path_candidates(
+            Some(profile),
+            &[
+                &["endpoints", "overageSpendLimit", "utilization"],
+                &["endpoints", "overageSpendLimit", "percentage"],
+                &["endpoints", "overageSpendLimit", "percent_used"],
+                &["endpoints", "overageSpendLimit", "percentUsed"],
+            ],
+        )
+        .map(normalize_desktop_usage_percentage)
+    });
+
     let extra_enabled = read_bool_value(
-        profile
-            .get("endpoints")
-            .and_then(|value| value.get("organizationUsage"))
-            .and_then(|value| value.get("extra_usage"))
+        usage_root
+            .get("extra_usage")
             .and_then(|value| value.get("is_enabled")),
     )
     .or_else(|| {
         read_bool_value(
-            profile
-                .get("endpoints")
-                .and_then(|value| value.get("organizationUsage"))
-                .and_then(|value| value.get("extraUsage"))
+            usage_root
+                .get("extraUsage")
                 .and_then(|value| value.get("isEnabled")),
         )
     })
@@ -2178,137 +1877,166 @@ fn desktop_web_usage_to_quota(profile: &Value) -> Option<ClaudeQuota> {
                 .and_then(|value| value.get("is_enabled")),
         )
     })
-    .unwrap_or(extra_usage.is_some());
+    .unwrap_or(extra_usage_pct.is_some() || usage_root.get("extra_usage").is_some());
+
+    let has_window = five_hour.is_some() || seven_day.is_some() || seven_day_sonnet.is_some();
+    if !has_window && !(limits_parsed.has_limits_array && extra_enabled) {
+        return None;
+    }
+
+    let top_five_hour_reset = first_reset_path_candidates(
+        Some(usage_root),
+        &[
+            &["five_hour", "resets_at"],
+            &["five_hour", "reset_at"],
+            &["fiveHour", "resetsAt"],
+            &["fiveHour", "resetAt"],
+            &["five_hour_reset_time"],
+            &["fiveHourResetTime"],
+        ],
+    );
+    let top_seven_day_reset = first_reset_path_candidates(
+        Some(usage_root),
+        &[
+            &["seven_day", "resets_at"],
+            &["seven_day", "reset_at"],
+            &["sevenDay", "resetsAt"],
+            &["sevenDay", "resetAt"],
+            &["seven_day_reset_time"],
+            &["sevenDayResetTime"],
+        ],
+    );
+    let top_seven_day_sonnet_reset = first_reset_path_candidates(
+        Some(usage_root),
+        &[
+            &["seven_day_sonnet", "resets_at"],
+            &["seven_day_sonnet", "reset_at"],
+            &["sevenDaySonnet", "resetsAt"],
+            &["sevenDaySonnet", "resetAt"],
+            &["seven_day_sonnet_reset_time"],
+            &["sevenDaySonnetResetTime"],
+        ],
+    );
 
     let endpoints = profile.get("endpoints");
     Some(ClaudeQuota {
-        five_hour_percentage: five_hour
-            .map(normalize_desktop_usage_percentage)
-            .unwrap_or(0),
-        five_hour_reset_time: first_reset_path_candidates(
-            Some(profile),
-            &[
-                &["endpoints", "organizationUsage", "five_hour", "resets_at"],
-                &["endpoints", "organizationUsage", "five_hour", "reset_at"],
-                &["endpoints", "organizationUsage", "fiveHour", "resetsAt"],
-                &["endpoints", "organizationUsage", "fiveHour", "resetAt"],
-                &["endpoints", "organizationUsage", "five_hour_reset_time"],
-                &["endpoints", "organizationUsage", "fiveHourResetTime"],
-            ],
-        ),
-        seven_day_percentage: seven_day
-            .map(normalize_desktop_usage_percentage)
-            .unwrap_or(0),
-        seven_day_reset_time: first_reset_path_candidates(
-            Some(profile),
-            &[
-                &["endpoints", "organizationUsage", "seven_day", "resets_at"],
-                &["endpoints", "organizationUsage", "seven_day", "reset_at"],
-                &["endpoints", "organizationUsage", "sevenDay", "resetsAt"],
-                &["endpoints", "organizationUsage", "sevenDay", "resetAt"],
-                &["endpoints", "organizationUsage", "seven_day_reset_time"],
-                &["endpoints", "organizationUsage", "sevenDayResetTime"],
-            ],
-        ),
-        seven_day_sonnet_percentage: seven_day_sonnet.map(normalize_desktop_usage_percentage),
-        seven_day_sonnet_reset_time: first_reset_path_candidates(
-            Some(profile),
-            &[
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "seven_day_sonnet",
-                    "resets_at",
-                ],
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "seven_day_sonnet",
-                    "reset_at",
-                ],
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "sevenDaySonnet",
-                    "resetsAt",
-                ],
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "sevenDaySonnet",
-                    "resetAt",
-                ],
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "seven_day_sonnet_reset_time",
-                ],
-                &["endpoints", "organizationUsage", "sevenDaySonnetResetTime"],
-            ],
-        ),
-        extra_usage_percentage: extra_enabled.then(|| {
-            extra_usage
-                .map(normalize_desktop_usage_percentage)
-                .unwrap_or(0)
-        }),
+        five_hour_percentage: five_hour.unwrap_or(0),
+        five_hour_reset_time: if limits_parsed.five_hour_percentage.is_some() {
+            limits_parsed.five_hour_reset_time.or(top_five_hour_reset)
+        } else {
+            top_five_hour_reset
+        },
+        seven_day_percentage: seven_day.unwrap_or(0),
+        seven_day_reset_time: if limits_parsed.seven_day_percentage.is_some() {
+            limits_parsed.seven_day_reset_time.or(top_seven_day_reset)
+        } else {
+            top_seven_day_reset
+        },
+        seven_day_sonnet_percentage: seven_day_sonnet,
+        seven_day_sonnet_reset_time: if limits_parsed.seven_day_sonnet_percentage.is_some() {
+            limits_parsed.seven_day_sonnet_reset_time
+        } else {
+            top_seven_day_sonnet_reset
+        },
+        extra_usage_percentage: extra_enabled.then(|| extra_usage_pct.unwrap_or(0)),
         extra_usage_reset_time: first_reset_path_candidates(
-            Some(profile),
+            Some(usage_root),
             &[
-                &["endpoints", "organizationUsage", "extra_usage", "resets_at"],
-                &["endpoints", "organizationUsage", "extraUsage", "resetsAt"],
-                &["endpoints", "overageSpendLimit", "resets_at"],
-                &["endpoints", "overageSpendLimit", "resetsAt"],
+                &["extra_usage", "resets_at"],
+                &["extraUsage", "resetsAt"],
             ],
-        ),
+        )
+        .or_else(|| {
+            first_reset_path_candidates(
+                Some(profile),
+                &[
+                    &["endpoints", "overageSpendLimit", "resets_at"],
+                    &["endpoints", "overageSpendLimit", "resetsAt"],
+                ],
+            )
+        }),
         extra_usage_used_cents: first_i64_path_candidates(
-            Some(profile),
+            Some(usage_root),
             &[
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "extra_usage",
-                    "used_credits",
-                ],
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "extraUsage",
-                    "usedCredits",
-                ],
-                &["endpoints", "overageSpendLimit", "used_credits"],
-                &["endpoints", "overageSpendLimit", "usedCredits"],
-                &["endpoints", "overageSpendLimit", "used_cents"],
-                &["endpoints", "overageSpendLimit", "usedCents"],
+                &["extra_usage", "used_credits"],
+                &["extra_usage", "used_cents"],
+                &["extraUsage", "usedCredits"],
             ],
-        ),
+        )
+        .or_else(|| {
+            first_i64_path_candidates(
+                Some(profile),
+                &[
+                    &["endpoints", "overageSpendLimit", "used_credits"],
+                    &["endpoints", "overageSpendLimit", "usedCredits"],
+                    &["endpoints", "overageSpendLimit", "used_cents"],
+                    &["endpoints", "overageSpendLimit", "usedCents"],
+                ],
+            )
+        }),
         extra_usage_limit_cents: first_i64_path_candidates(
-            Some(profile),
+            Some(usage_root),
             &[
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "extra_usage",
-                    "monthly_limit",
-                ],
-                &[
-                    "endpoints",
-                    "organizationUsage",
-                    "extraUsage",
-                    "monthlyLimit",
-                ],
-                &["endpoints", "overageSpendLimit", "monthly_limit"],
-                &["endpoints", "overageSpendLimit", "monthlyLimit"],
-                &["endpoints", "overageSpendLimit", "limit_cents"],
-                &["endpoints", "overageSpendLimit", "limitCents"],
+                &["extra_usage", "monthly_limit"],
+                &["extra_usage", "limit_cents"],
+                &["extraUsage", "monthlyLimit"],
             ],
-        ),
-        raw_data: Some(json!({
-            "source": "claude_desktop_web",
-            "organizationUsage": endpoints.and_then(|value| value.get("organizationUsage")).cloned(),
-            "subscriptionDetails": endpoints.and_then(|value| value.get("subscriptionDetails")).cloned(),
-            "overageSpendLimit": endpoints.and_then(|value| value.get("overageSpendLimit")).cloned(),
-        })),
+        )
+        .or_else(|| {
+            first_i64_path_candidates(
+                Some(profile),
+                &[
+                    &["endpoints", "overageSpendLimit", "monthly_limit"],
+                    &["endpoints", "overageSpendLimit", "monthlyLimit"],
+                    &["endpoints", "overageSpendLimit", "limit_cents"],
+                    &["endpoints", "overageSpendLimit", "limitCents"],
+                ],
+            )
+        }),
+        raw_data: Some(if let Some(endpoints) = endpoints {
+            json!({
+                "source": "claude_desktop_web",
+                "organizationUsage": endpoints.get("organizationUsage").cloned(),
+                "subscriptionDetails": endpoints.get("subscriptionDetails").cloned(),
+                "overageSpendLimit": endpoints.get("overageSpendLimit").cloned(),
+            })
+        } else {
+            usage_root.clone()
+        }),
     })
+}
+
+fn normalize_cached_desktop_plan_from_raw(account: &mut ClaudeAccount) -> bool {
+    if account.auth_mode != ClaudeAuthMode::DesktopOAuth {
+        return false;
+    }
+    let Some(raw) = account.claude_usage_raw.as_ref() else {
+        return false;
+    };
+    let (Some(plan_type), raw_plan) = desktop_plan_from_profile(raw) else {
+        return false;
+    };
+    let mut changed = false;
+    if account.plan_type.as_deref() != Some(plan_type.as_str()) {
+        account.plan_type = Some(plan_type.clone());
+        changed = true;
+    }
+    if let Some(summary) = account
+        .claude_config_raw
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|obj| obj.get_mut("desktopProfile"))
+        .and_then(Value::as_object_mut)
+        .and_then(|obj| obj.get_mut("webProfileSummary"))
+        .and_then(Value::as_object_mut)
+    {
+        if summary.get("planType").and_then(Value::as_str) != Some(plan_type.as_str()) {
+            summary.insert("planType".to_string(), json!(plan_type));
+            summary.insert("rawPlan".to_string(), json!(raw_plan));
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn normalize_cached_desktop_quota_from_raw(account: &mut ClaudeAccount) -> bool {
@@ -2381,154 +2109,11 @@ fn desktop_web_profile_summary(profile: &Value) -> Value {
         ],
     )
     .or_else(|| find_string_by_key(profile, &["account_uuid", "accountUuid"]));
-    let organization_uuid = first_string_path_candidates(
-        Some(profile),
-        &[
-            &["endpoints", "accountProfile", "organization", "uuid"],
-            &["endpoints", "account", "organization", "uuid"],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "activeOrganization",
-                "uuid",
-            ],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "active_organization",
-                "uuid",
-            ],
-            &["endpoints", "bootstrapAppStart", "organization", "uuid"],
-        ],
-    )
-    .or_else(|| find_string_by_key(profile, &["organization_uuid", "organizationUuid"]));
-    let organization_name = first_string_path_candidates(
-        Some(profile),
-        &[
-            &["endpoints", "accountProfile", "organization", "name"],
-            &[
-                "endpoints",
-                "accountProfile",
-                "organization",
-                "display_name",
-            ],
-            &["endpoints", "account", "organization", "name"],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "activeOrganization",
-                "name",
-            ],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "active_organization",
-                "name",
-            ],
-            &["endpoints", "bootstrapAppStart", "organization", "name"],
-        ],
-    )
-    .or_else(|| find_string_by_key(profile, &["organization_name", "organizationName"]));
-    let raw_plan = first_string_path_candidates(
-        Some(profile),
-        &[
-            &["endpoints", "subscriptionDetails", "plan_type"],
-            &["endpoints", "subscriptionDetails", "planType"],
-            &["endpoints", "subscriptionDetails", "plan"],
-            &["endpoints", "subscriptionDetails", "tier"],
-            &["endpoints", "subscriptionDetails", "subscription_type"],
-            &["endpoints", "subscriptionDetails", "subscriptionType"],
-            &[
-                "endpoints",
-                "subscriptionDetails",
-                "subscription",
-                "plan_type",
-            ],
-            &[
-                "endpoints",
-                "subscriptionDetails",
-                "subscription",
-                "planType",
-            ],
-            &["endpoints", "subscriptionDetails", "subscription", "plan"],
-            &["endpoints", "subscriptionDetails", "subscription", "tier"],
-            &["endpoints", "organizationUsage", "plan_type"],
-            &["endpoints", "organizationUsage", "planType"],
-            &["endpoints", "organizationUsage", "subscription_type"],
-            &["endpoints", "organizationUsage", "subscriptionType"],
-            &[
-                "endpoints",
-                "accountProfile",
-                "organization",
-                "rate_limit_tier",
-            ],
-            &[
-                "endpoints",
-                "accountProfile",
-                "organization",
-                "organization_type",
-            ],
-            &[
-                "endpoints",
-                "accountProfile",
-                "organization",
-                "billing_type",
-            ],
-            &["endpoints", "account", "organization", "rate_limit_tier"],
-            &["endpoints", "account", "organization", "organization_type"],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "activeOrganization",
-                "rate_limit_tier",
-            ],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "activeOrganization",
-                "organization_type",
-            ],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "active_organization",
-                "rate_limit_tier",
-            ],
-            &[
-                "endpoints",
-                "bootstrapAppStart",
-                "active_organization",
-                "organization_type",
-            ],
-        ],
-    )
-    .or_else(|| {
-        find_string_by_key(
-            profile,
-            &[
-                "rate_limit_tier",
-                "rateLimitTier",
-                "subscription_type",
-                "subscriptionType",
-                "billing_type",
-                "billingType",
-                "organization_type",
-                "organizationType",
-                "plan_type",
-                "planType",
-                "plan_name",
-                "planName",
-                "subscription_tier",
-                "subscriptionTier",
-                "plan",
-                "tier",
-            ],
-        )
-    });
-    // 严格对齐官方：仅 capabilities 识别、OAuth profile organization_type 识别。
-    // 拿不到时返回 None，与官方 "没值则不显示" 一致。
-    let plan_type = infer_desktop_plan_from_capabilities(profile)
-        .or_else(|| normalize_desktop_plan_value(raw_plan.clone()));
+    let organization = desktop_plan_organization(profile);
+    let organization_uuid = read_string_path(profile, &["lastActiveOrg"])
+        .or_else(|| organization.and_then(|org| read_string_path(org, &["uuid"])));
+    let organization_name = organization.and_then(|org| read_string_path(org, &["name"]));
+    let (plan_type, raw_plan) = desktop_plan_from_profile(profile);
     json!({
         "fetchedAt": read_string_path(profile, &["fetchedAt"]),
         "email": email,
@@ -2572,6 +2157,43 @@ fn desktop_web_profile_error_message(profile: &Value) -> Option<String> {
     ))
 }
 
+/// Reported when Claude Web no longer accepts the saved login.
+const DESKTOP_SESSION_INVALID_CODE: &str = "desktop_session_invalid";
+const DESKTOP_USAGE_FAILED_CODE: &str = "desktop_usage_refresh_failed";
+
+fn desktop_usage_error_is_session_invalid(error: &str) -> bool {
+    error.contains("account_session_invalid")
+}
+
+fn desktop_web_usage_error_code(profile: &Value) -> &'static str {
+    let session_invalid = profile
+        .pointer("/errors/organizationUsage")
+        .and_then(Value::as_str)
+        .is_some_and(desktop_usage_error_is_session_invalid);
+    if session_invalid {
+        DESKTOP_SESSION_INVALID_CODE
+    } else {
+        DESKTOP_USAGE_FAILED_CODE
+    }
+}
+
+/// A network or Cloudflare failure says nothing about the login, so it must not
+/// clear an earlier rejection. A successful refresh or a new login does.
+fn set_desktop_usage_error(account: &mut ClaudeAccount, code: &str, message: String) {
+    let already_invalid = account
+        .quota_error
+        .as_ref()
+        .is_some_and(|error| error.code.as_deref() == Some(DESKTOP_SESSION_INVALID_CODE));
+    if already_invalid && code != DESKTOP_SESSION_INVALID_CODE {
+        return;
+    }
+    account.quota_error = Some(ClaudeQuotaErrorInfo {
+        code: Some(code.to_string()),
+        message,
+        timestamp: now_ts(),
+    });
+}
+
 fn desktop_web_usage_error_message(profile: &Value) -> Option<String> {
     let error = profile
         .get("errors")
@@ -2580,6 +2202,11 @@ fn desktop_web_usage_error_message(profile: &Value) -> Option<String> {
         .and_then(|value| normalize_non_empty(value.as_str()))?;
     if error.contains("missing lastActiveOrg") {
         return Some("Claude 账号缺少组织信息，暂时无法刷新额度。".to_string());
+    }
+    if desktop_usage_error_is_session_invalid(&error) {
+        return Some(
+            "Claude 登录已失效，请重新登录；如果无法登录，账号可能已被停用。".to_string(),
+        );
     }
     if desktop_error_is_cloudflare_challenge(&error) {
         return Some(
@@ -2704,13 +2331,15 @@ fn apply_desktop_web_profile(account: &mut ClaudeAccount, profile: &Value) -> bo
     applied
 }
 
-pub fn export_accounts(account_ids: &[String]) -> Result<String, String> {
-    let accounts: Vec<ClaudeAccount> = account_ids
-        .iter()
-        .filter_map(|id| load_account_file(id))
-        .filter(|account| account.auth_mode != ClaudeAuthMode::DesktopOAuth)
-        .collect();
-    serde_json::to_string_pretty(&accounts).map_err(|e| format!("序列化导出 JSON 失败: {}", e))
+pub fn export_accounts(
+    account_ids: &[String],
+) -> Result<crate::modules::account_export::Report, String> {
+    crate::modules::account_export::collect(account_ids, load_account_file, |account| {
+        (
+            &account.id,
+            account.auth_mode != ClaudeAuthMode::DesktopOAuth,
+        )
+    })
 }
 
 pub fn read_config_file(path: &Path) -> Result<Option<Value>, String> {
@@ -2829,6 +2458,42 @@ fn managed_env_keys_for_settings(settings_path: &Path) -> BTreeSet<String> {
     keys
 }
 
+pub(super) struct ClaudeCodeProfileAuthSnapshot {
+    managed_env_keys: BTreeSet<String>,
+    #[cfg(target_os = "macos")]
+    keychain: Option<Option<Value>>,
+}
+
+impl ClaudeCodeProfileAuthSnapshot {
+    pub(super) fn capture(config_dir: &Path, _writes_oauth: bool) -> Result<Self, String> {
+        let settings_path = get_claude_code_settings_path(config_dir);
+        let managed_env_keys = read_settings_managed_env_keys()
+            .remove(&managed_env_store_key(&settings_path))
+            .unwrap_or_default().into_iter().collect();
+        Ok(Self {
+            managed_env_keys,
+            #[cfg(target_os = "macos")]
+            keychain: _writes_oauth.then(|| read_claude_code_keychain_credentials(config_dir)).transpose()?,
+        })
+    }
+
+    pub(super) fn restore(self, config_dir: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(saved) = self.keychain {
+            match saved {
+                Some(credentials) => write_claude_code_keychain_credentials(config_dir, &credentials)?,
+                None => {
+                    delete_claude_code_keychain_credentials(config_dir);
+                    if read_claude_code_keychain_credentials(config_dir)?.is_some() {
+                        return Err("Claude Code profile keychain rollback failed".into());
+                    }
+                }
+            }
+        }
+        record_settings_managed_env_keys(&get_claude_code_settings_path(config_dir), self.managed_env_keys)
+    }
+}
+
 fn clear_api_key_env_from_claude_code_settings(config_dir: &Path) -> Result<(), String> {
     let settings_path = get_claude_code_settings_path(config_dir);
     let recorded_keys = read_settings_managed_env_keys();
@@ -2914,18 +2579,12 @@ fn inject_api_key_to_claude_code_settings(
 
     fs::create_dir_all(&config_dir).map_err(|e| format!("创建 Claude Code 配置目录失败: {}", e))?;
     let mut settings = read_config_file(&settings_path)?.unwrap_or_else(|| json!({}));
-    if !settings.is_object() {
-        settings = json!({});
-    }
 
     let keys_to_clear = managed_env_keys_for_settings(&settings_path);
     let object = settings
         .as_object_mut()
         .ok_or_else(|| "Claude settings.json 结构非法".to_string())?;
     let env_value = object.entry("env".to_string()).or_insert_with(|| json!({}));
-    if !env_value.is_object() {
-        *env_value = json!({});
-    }
     let env_object = env_value
         .as_object_mut()
         .ok_or_else(|| "Claude settings.json env 结构非法".to_string())?;
@@ -3156,22 +2815,51 @@ fn inject_oauth_account_to_claude_code(
     Ok(())
 }
 
-pub fn inject_to_claude_config(account_id: &str, config_dir: Option<&Path>) -> Result<(), String> {
+fn record_claude_last_used(account_id: &str, mut account: ClaudeAccount) {
+    crate::modules::provider_current_state::record_switch_time("Claude", account_id, |id| {
+        if matches!(account.auth_mode, ClaudeAuthMode::OAuth | ClaudeAuthMode::SetupToken) {
+            // 只在凭据仍匹配时更新时间，不覆盖 CLI 已轮换的登录态。
+            return update_oauth_account_if_current(id, &account.claude_credentials_raw, |current| {
+                current.last_used = now_ts_ms();
+                Ok(())
+            })
+            .map(|_| ());
+        }
+        account.last_used = now_ts_ms();
+        save_account_and_index(account).map(|_| ())
+    });
+}
+
+pub fn inject_to_claude_config(
+    account_id: &str,
+    config_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
     let account = load_account(account_id).ok_or_else(|| "Claude 账号不存在".to_string())?;
     if account.auth_mode == ClaudeAuthMode::DesktopGateway {
         if let Some(target_dir) = config_dir {
             restore_desktop_gateway_account_to_profile(account_id, target_dir, false)?;
-            return Ok(());
+            return Ok(None);
         }
         quit_claude_desktop_for_profile_write()?;
+        #[cfg(target_os = "macos")]
+        if let Err(error) = get_default_claude_desktop_user_data_dir()
+            .and_then(|target_dir| write_back_default_desktop_login(&target_dir, None))
+        {
+            logger::log_warn(&format!("[Claude Switch] 回写原账号登录态失败: {error}"));
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(error) = get_default_claude_desktop_user_data_dir()
+            .and_then(|target_dir| queue_windows_desktop_login_write_back(&target_dir, None))
+        {
+            logger::log_warn(&format!("[Claude Switch] 无法安排原账号登录态回写: {error}"));
+        }
         write_default_desktop_gateway_profile(&account)?;
+        #[cfg(not(target_os = "macos"))]
         crate::modules::claude_instance::ensure_claude_launch_path_configured()?;
         launch_default_claude_desktop()?;
 
-        let mut updated = account.clone();
-        updated.last_used = now_ts_ms();
-        save_account_and_index(updated)?;
-        return Ok(());
+        record_claude_last_used(account_id, account);
+        return Ok(None);
     }
     if account.auth_mode == ClaudeAuthMode::DesktopOAuth {
         if config_dir.is_some() {
@@ -3185,36 +2873,60 @@ pub fn inject_to_claude_config(account_id: &str, config_dir: Option<&Path>) -> R
             .ok_or_else(|| "Claude 账号缺少 profile 快照".to_string())?;
         let target_dir = get_default_claude_desktop_user_data_dir()?;
         quit_claude_desktop_for_profile_write()?;
-        let _backup_dir = backup_current_desktop_profile(&target_dir)?;
+        let backup = backup_current_desktop_profile(&target_dir)?;
+        #[cfg(target_os = "macos")]
+        if let Some(backup) = backup {
+            if let Err(error) = write_back_default_desktop_login(&target_dir, Some(&backup)) {
+                logger::log_warn(&format!(
+                    "[Claude Switch] 回写原账号登录态失败，已保留切换前备份: {error}"
+                ));
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(backup) = backup {
+            if let Err(error) = queue_windows_desktop_login_write_back(&target_dir, Some(backup)) {
+                logger::log_warn(&format!(
+                    "[Claude Switch] 无法安排原账号登录态回写，已保留切换前备份: {error}"
+                ));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = backup;
         restore_default_desktop_gateway_official_config()?;
-        restore_desktop_profile_snapshot(&snapshot_dir, &target_dir)?;
+        restore_desktop_profile_snapshot(&snapshot_dir, &target_dir, account.account_uuid.as_deref())?;
         restore_default_desktop_gateway_official_config()?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let sync_warning = if crate::modules::config::get_user_config().claude_share_code_sessions_on_switch {
+            desktop_code_sessions::sync_before_launch(&target_dir, &account).err()
+                .map(|error| {
+                    let message = format!("同步 Code 会话列表失败：{error}");
+                    logger::log_warn(&format!("[Claude Switch] {message}"));
+                    message
+                })
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let sync_warning = None;
 
-        let mut updated = account.clone();
-        updated.last_used = now_ts_ms();
-        save_account_and_index(updated)?;
+        record_claude_last_used(account_id, account);
         launch_default_claude_desktop()?;
-        return Ok(());
+        return Ok(sync_warning);
     }
     if account.auth_mode == ClaudeAuthMode::ApiKey {
         inject_api_key_to_claude_code_settings(&account, config_dir)?;
-        let mut updated = account.clone();
-        updated.last_used = now_ts_ms();
-        save_account_and_index(updated)?;
-        return Ok(());
+        record_claude_last_used(account_id, account);
+        return Ok(None);
     }
     let config_dir_path = get_effective_claude_code_config_dir(config_dir)?;
     clear_api_key_env_from_claude_code_settings(&config_dir_path)?;
     inject_oauth_account_to_claude_code(&account, config_dir)?;
 
-    update_oauth_account_if_current(account_id, &account.claude_credentials_raw, |current| {
-        current.last_used = now_ts_ms();
-        Ok(())
-    })?;
-    Ok(())
+    record_claude_last_used(account_id, account);
+    Ok(None)
 }
 
-pub fn inject_to_claude(account_id: &str) -> Result<(), String> {
+pub fn inject_to_claude(account_id: &str) -> Result<Option<String>, String> {
     inject_to_claude_config(account_id, None)
 }
 
@@ -3341,6 +3053,7 @@ pub fn update_account_note(account_id: &str, note: Option<&str>) -> Result<Claud
 }
 
 fn usage_to_quota(raw: &Value) -> ClaudeQuota {
+    let limits_parsed = parse_official_usage_limits(raw);
     let five_hour = raw.get("five_hour");
     let seven_day = raw.get("seven_day");
     let seven_day_sonnet = raw
@@ -3354,31 +3067,50 @@ fn usage_to_quota(raw: &Value) -> ClaudeQuota {
         .and_then(|item| item.as_bool())
         .unwrap_or(false);
     let extra_usage_percentage = extra_enabled.then(|| {
-        clamp_percentage(
-            extra_usage
-                .and_then(|item| item.get("utilization"))
-                .and_then(|item| item.as_f64()),
-        )
+        clamp_percentage(read_f64_value(extra_usage.and_then(|item| item.get("utilization"))))
     });
 
+    let top_five_hour = five_hour
+        .and_then(|item| read_f64_value(item.get("utilization")))
+        .map(|val| clamp_percentage(Some(val)));
+    let top_five_hour_reset = parse_reset_seconds(five_hour.and_then(|item| item.get("resets_at")));
+    let top_seven_day = seven_day
+        .and_then(|item| read_f64_value(item.get("utilization")))
+        .map(|val| clamp_percentage(Some(val)));
+    let top_seven_day_reset = parse_reset_seconds(seven_day.and_then(|item| item.get("resets_at")));
+    let top_seven_day_sonnet = seven_day_sonnet
+        .and_then(|item| read_f64_value(item.get("utilization")))
+        .map(|val| clamp_percentage(Some(val)));
+    let top_seven_day_sonnet_reset =
+        parse_reset_seconds(seven_day_sonnet.and_then(|item| item.get("resets_at")));
+
     ClaudeQuota {
-        five_hour_percentage: clamp_percentage(
-            five_hour
-                .and_then(|item| item.get("utilization"))
-                .and_then(|item| item.as_f64()),
-        ),
-        five_hour_reset_time: parse_reset_seconds(five_hour.and_then(|item| item.get("resets_at"))),
-        seven_day_percentage: clamp_percentage(
-            seven_day
-                .and_then(|item| item.get("utilization"))
-                .and_then(|item| item.as_f64()),
-        ),
-        seven_day_reset_time: parse_reset_seconds(seven_day.and_then(|item| item.get("resets_at"))),
-        seven_day_sonnet_percentage: seven_day_sonnet
-            .map(|item| clamp_percentage(item.get("utilization").and_then(|value| value.as_f64()))),
-        seven_day_sonnet_reset_time: parse_reset_seconds(
-            seven_day_sonnet.and_then(|item| item.get("resets_at")),
-        ),
+        five_hour_percentage: limits_parsed
+            .five_hour_percentage
+            .or(top_five_hour)
+            .unwrap_or(0),
+        five_hour_reset_time: if limits_parsed.five_hour_percentage.is_some() {
+            limits_parsed.five_hour_reset_time.or(top_five_hour_reset)
+        } else {
+            top_five_hour_reset
+        },
+        seven_day_percentage: limits_parsed
+            .seven_day_percentage
+            .or(top_seven_day)
+            .unwrap_or(0),
+        seven_day_reset_time: if limits_parsed.seven_day_percentage.is_some() {
+            limits_parsed.seven_day_reset_time.or(top_seven_day_reset)
+        } else {
+            top_seven_day_reset
+        },
+        seven_day_sonnet_percentage: limits_parsed
+            .seven_day_sonnet_percentage
+            .or(top_seven_day_sonnet),
+        seven_day_sonnet_reset_time: if limits_parsed.seven_day_sonnet_percentage.is_some() {
+            limits_parsed.seven_day_sonnet_reset_time
+        } else {
+            top_seven_day_sonnet_reset
+        },
         extra_usage_percentage,
         extra_usage_reset_time: parse_reset_seconds(
             extra_usage.and_then(|item| item.get("resets_at")),
@@ -3397,7 +3129,7 @@ async fn refresh_oauth_credentials(credentials: &Value) -> Result<Option<Value>,
     let Some(refresh_token) = credentials_refresh_token(credentials) else {
         return Ok(None);
     };
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::platform_client_builder("claude")?
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
@@ -3473,7 +3205,7 @@ async fn request_usage(access_token: &str) -> Result<Value, String> {
         HeaderValue::from_static("antigravity-cockpit-tools"),
     );
 
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::platform_client_builder("claude")?
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
@@ -3495,170 +3227,200 @@ async fn request_usage(access_token: &str) -> Result<Value, String> {
 }
 
 pub async fn refresh_account_quota(account_id: &str) -> Result<ClaudeAccount, String> {
-    let Some(_refresh_guard) = ClaudeQuotaRefreshGuard::acquire(account_id) else {
-        return load_account(account_id).ok_or_else(|| "Claude 账号不存在".to_string());
-    };
-    let mut account = load_account(account_id).ok_or_else(|| "Claude 账号不存在".to_string())?;
-    if matches!(
-        account.auth_mode,
-        ClaudeAuthMode::ApiKey | ClaudeAuthMode::DesktopGateway
-    ) {
-        account.quota = None;
-        account.quota_error = Some(ClaudeQuotaErrorInfo {
-            code: Some("unsupported_auth_mode".to_string()),
-            message: if account.auth_mode == ClaudeAuthMode::DesktopGateway {
-                "Claude Gateway 账号不支持 Claude 订阅配额刷新，请在供应商后台查看用量。"
-                    .to_string()
-            } else {
-                "Claude API Key 账号不支持 Claude 订阅配额刷新，请在 Anthropic Console 查看用量。"
-                    .to_string()
-            },
-            timestamp: now_ts(),
-        });
-        account.usage_updated_at = Some(now_ts_ms());
-        return save_account_and_index(account);
-    }
-    if account.auth_mode == ClaudeAuthMode::DesktopOAuth {
-        let snapshot_dir = resolve_valid_desktop_profile_dir(&mut account)?;
-        let local_profile_applied = apply_desktop_local_profile(&mut account, &snapshot_dir);
-        let silent_result = fetch_desktop_web_profile_silent(&snapshot_dir).await;
-        let web_profile_result =
-            resolve_desktop_web_profile_with_hidden_probe(account_id, silent_result, || {
-                probe_desktop_web_profile_hidden_with_cooldown(account_id, &snapshot_dir)
-            })
-            .await;
-        match web_profile_result {
-            Ok(web_profile) => {
-                let web_quota_available = desktop_web_usage_to_quota(&web_profile).is_some();
-                let usage_error = desktop_web_usage_error_message(&web_profile);
-                let profile_applied = apply_desktop_web_profile(&mut account, &web_profile);
-                if profile_applied
-                    || local_profile_applied
-                    || desktop_account_has_real_profile_data(&account)
-                {
-                    account.status = None;
-                    account.status_reason = None;
-                    if web_quota_available {
-                        account.quota_error = None;
-                    } else if let Some(message) = usage_error {
+    crate::modules::platform_account_proxy::with_route("claude", account_id, async {
+        let Some(_refresh_guard) = ClaudeQuotaRefreshGuard::acquire(account_id) else {
+            return load_account(account_id).ok_or_else(|| "Claude 账号不存在".to_string());
+        };
+        let mut account = load_account(account_id).ok_or_else(|| "Claude 账号不存在".to_string())?;
+        if matches!(
+            account.auth_mode,
+            ClaudeAuthMode::ApiKey | ClaudeAuthMode::DesktopGateway
+        ) {
+            account.quota = None;
+            account.quota_error = Some(ClaudeQuotaErrorInfo {
+                code: Some("unsupported_auth_mode".to_string()),
+                message: if account.auth_mode == ClaudeAuthMode::DesktopGateway {
+                    "Claude Gateway 账号不支持 Claude 订阅配额刷新，请在供应商后台查看用量。"
+                        .to_string()
+                } else {
+                    "Claude API Key 账号不支持 Claude 订阅配额刷新，请在 Anthropic Console 查看用量。"
+                        .to_string()
+                },
+                timestamp: now_ts(),
+            });
+            account.usage_updated_at = Some(now_ts_ms());
+            return save_account_and_index(account);
+        }
+        if account.auth_mode == ClaudeAuthMode::DesktopOAuth {
+            let (local_profile_applied, web_profile_result) =
+                refresh_desktop_oauth_web_profile(&mut account).await?;
+            match web_profile_result {
+                Ok(web_profile) => {
+                    let web_quota_available = desktop_web_usage_to_quota(&web_profile).is_some();
+                    let usage_error = desktop_web_usage_error_message(&web_profile);
+                    let profile_applied = apply_desktop_web_profile(&mut account, &web_profile);
+                    if profile_applied
+                        || local_profile_applied
+                        || desktop_account_has_real_profile_data(&account)
+                    {
+                        account.status = None;
+                        account.status_reason = None;
+                        if web_quota_available {
+                            account.quota_error = None;
+                        } else if let Some(message) = usage_error {
+                            set_desktop_usage_error(
+                                &mut account,
+                                desktop_web_usage_error_code(&web_profile),
+                                message,
+                            );
+                        } else {
+                            account.quota_error = None;
+                        }
+                    } else {
+                        let message =
+                            desktop_web_profile_error_message(&web_profile).unwrap_or_else(|| {
+                                "Claude 资料接口未返回邮箱、头像或套餐字段。".to_string()
+                            });
                         account.quota_error = Some(ClaudeQuotaErrorInfo {
-                            code: Some("desktop_usage_refresh_failed".to_string()),
-                            message,
+                            code: Some("desktop_profile_failed".to_string()),
+                            message: message.clone(),
                             timestamp: now_ts(),
                         });
-                    } else {
-                        account.quota_error = None;
+                        account.status_reason = Some(message);
                     }
-                } else {
-                    let message =
-                        desktop_web_profile_error_message(&web_profile).unwrap_or_else(|| {
-                            "Claude 资料接口未返回邮箱、头像或套餐字段。".to_string()
+                }
+                Err(error) => {
+                    logger::log_warn(&format!(
+                        "[Claude] 刷新账号资料失败: account_id={}, error={}",
+                        account_id, error
+                    ));
+                    let message = format!("Claude 资料刷新失败: {}", error);
+                    if local_profile_applied || desktop_account_has_real_profile_data(&account) {
+                        set_desktop_usage_error(&mut account, DESKTOP_USAGE_FAILED_CODE, message);
+                        account.status = None;
+                        account.status_reason = None;
+                    } else {
+                        account.quota_error = Some(ClaudeQuotaErrorInfo {
+                            code: Some("desktop_profile_failed".to_string()),
+                            message: message.clone(),
+                            timestamp: now_ts(),
                         });
-                    account.quota_error = Some(ClaudeQuotaErrorInfo {
-                        code: Some("desktop_profile_failed".to_string()),
-                        message: message.clone(),
-                        timestamp: now_ts(),
-                    });
-                    account.status_reason = Some(message);
+                        account.status_reason = Some(message);
+                    }
                 }
             }
-            Err(error) => {
-                logger::log_warn(&format!(
-                    "[Claude] 刷新账号资料失败: account_id={}, error={}",
-                    account_id, error
-                ));
-                let message = format!("Claude 资料刷新失败: {}", error);
-                if local_profile_applied || desktop_account_has_real_profile_data(&account) {
+            return save_account_and_index(account);
+        }
+
+        if account.auth_mode == ClaudeAuthMode::OAuth
+            && account
+                .claude_credentials_raw
+                .as_ref()
+                .is_some_and(token_is_expired)
+        {
+            account = read_cli_oauth_before_refresh(account_id).await?;
+            if account.auth_mode != ClaudeAuthMode::OAuth {
+                return Ok(account);
+            }
+        }
+
+        let mut credentials = account
+            .claude_credentials_raw
+            .clone()
+            .ok_or_else(|| "Claude 账号缺少 credentials 快照".to_string())?;
+
+        if token_is_expired(&credentials) {
+            let mut result = refresh_oauth_credentials(&credentials).await;
+            if account.auth_mode == ClaudeAuthMode::OAuth
+                && result.as_ref().is_err_and(|error| error.contains("\"invalid_grant\""))
+            {
+                account = read_cli_oauth_before_refresh(account_id).await?;
+                if account.auth_mode != ClaudeAuthMode::OAuth {
+                    return Ok(account);
+                }
+                let Some(newer) = account.claude_credentials_raw.as_ref() else {
+                    return Ok(account);
+                };
+                if *newer != credentials {
+                    let refresh_token_changed =
+                        credentials_refresh_token(newer) != credentials_refresh_token(&credentials);
+                    credentials = newer.clone();
+                    if !token_is_expired(&credentials) {
+                        result = Ok(None);
+                    } else if refresh_token_changed {
+                        result = refresh_oauth_credentials(&credentials).await;
+                    }
+                }
+            }
+            match result {
+                Ok(Some(refreshed)) => {
+                    // Persist rotated credentials before the separate usage request can
+                    // fail or time out, and update bound CLI instances off the async runtime.
+                    account = update_oauth_account_if_current(
+                        account_id, &account.claude_credentials_raw, |current| {
+                            current.claude_credentials_raw = Some(refreshed.clone());
+                            Ok(())
+                        },
+                    )?;
+                    if account.claude_credentials_raw.as_ref() != Some(&refreshed) {
+                        return Ok(account);
+                    }
+                    credentials = refreshed;
+                    schedule_cli_oauth_credential_sync(&account.id);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    logger::log_warn(&format!(
+                        "[Claude Quota] OAuth 续期失败: account_id={}",
+                        account_id
+                    ));
                     account.quota_error = Some(ClaudeQuotaErrorInfo {
-                        code: Some("desktop_usage_refresh_failed".to_string()),
-                        message,
+                        code: Some("refresh_failed".to_string()),
+                        message: error,
                         timestamp: now_ts(),
                     });
-                    account.status = None;
-                    account.status_reason = None;
-                } else {
-                    account.quota_error = Some(ClaudeQuotaErrorInfo {
-                        code: Some("desktop_profile_failed".to_string()),
-                        message: message.clone(),
-                        timestamp: now_ts(),
-                    });
-                    account.status_reason = Some(message);
+                    account.usage_updated_at = Some(now_ts_ms());
+                    return save_oauth_quota_result(&account);
                 }
             }
         }
-        return save_account_and_index(account);
-    }
 
-    let mut credentials = account
-        .claude_credentials_raw
-        .clone()
-        .ok_or_else(|| "Claude 账号缺少 credentials 快照".to_string())?;
+        let Some(access_token) = credentials_access_token(&credentials) else {
+            account.quota_error = Some(ClaudeQuotaErrorInfo {
+                code: Some("missing_access_token".to_string()),
+                message: "Claude 账号缺少 accessToken".to_string(),
+                timestamp: now_ts(),
+            });
+            account.usage_updated_at = Some(now_ts_ms());
+            return save_oauth_quota_result(&account);
+        };
 
-    if token_is_expired(&credentials) {
-        match refresh_oauth_credentials(&credentials).await {
-            Ok(Some(refreshed)) => {
-                // Persist rotated credentials before the separate usage request can
-                // fail or time out, and update bound CLI instances off the async runtime.
-                account = update_oauth_account_if_current(
-                    account_id, &account.claude_credentials_raw, |current| {
-                        current.claude_credentials_raw = Some(refreshed.clone());
-                        Ok(())
-                    },
-                )?;
-                if account.claude_credentials_raw.as_ref() != Some(&refreshed) {
-                    return Ok(account);
-                }
-                credentials = refreshed;
-                schedule_cli_oauth_credential_sync(&account.id);
+        match request_usage(&access_token).await {
+            Ok(usage) => {
+                account.quota = Some(usage_to_quota(&usage));
+                account.claude_usage_raw = Some(usage);
+                account.usage_updated_at = Some(now_ts_ms());
+                account.quota_error = None;
+                account.status = None;
+                account.status_reason = None;
             }
-            Ok(None) => {}
             Err(error) => {
+                logger::log_warn(&format!(
+                    "[Claude Quota] 刷新失败: account_id={}, error={}",
+                    account_id, error
+                ));
                 account.quota_error = Some(ClaudeQuotaErrorInfo {
-                    code: Some("refresh_failed".to_string()),
+                    code: Some("usage_failed".to_string()),
                     message: error,
                     timestamp: now_ts(),
                 });
                 account.usage_updated_at = Some(now_ts_ms());
-                return save_oauth_quota_result(&account);
             }
         }
-    }
-
-    let Some(access_token) = credentials_access_token(&credentials) else {
-        account.quota_error = Some(ClaudeQuotaErrorInfo {
-            code: Some("missing_access_token".to_string()),
-            message: "Claude 账号缺少 accessToken".to_string(),
-            timestamp: now_ts(),
-        });
-        account.usage_updated_at = Some(now_ts_ms());
-        return save_oauth_quota_result(&account);
-    };
-
-    match request_usage(&access_token).await {
-        Ok(usage) => {
-            account.quota = Some(usage_to_quota(&usage));
-            account.claude_usage_raw = Some(usage);
-            account.usage_updated_at = Some(now_ts_ms());
-            account.quota_error = None;
-            account.status = None;
-            account.status_reason = None;
-        }
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Claude Quota] 刷新失败: account_id={}, error={}",
-                account_id, error
-            ));
-            account.quota_error = Some(ClaudeQuotaErrorInfo {
-                code: Some("usage_failed".to_string()),
-                message: error,
-                timestamp: now_ts(),
-            });
-            account.usage_updated_at = Some(now_ts_ms());
-        }
-    }
-    let account = save_oauth_quota_result(&account)?;
-    schedule_cli_oauth_credential_sync(&account.id);
-    Ok(account)
+        let account = save_oauth_quota_result(&account)?;
+        schedule_cli_oauth_credential_sync(&account.id);
+        Ok(account)
+    }).await
 }
 
 pub async fn refresh_all_quotas() -> Result<Vec<(String, Result<ClaudeAccount, String>)>, String> {
@@ -3669,4 +3431,64 @@ pub async fn refresh_all_quotas() -> Result<Vec<(String, Result<ClaudeAccount, S
         results.push((id.clone(), refresh_account_quota(&id).await));
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod desktop_session_status_tests {
+    use super::*;
+
+    fn failed_usage(error: &str) -> Value {
+        json!({ "errors": { "organizationUsage": error } })
+    }
+
+    fn account() -> ClaudeAccount {
+        serde_json::from_value(json!({
+            "id": "claude_desktop_test",
+            "email": "user@example.com",
+            "auth_mode": "desktop_oauth",
+            "created_at": 0,
+            "last_used": 0
+        }))
+        .unwrap()
+    }
+
+    fn code(account: &ClaudeAccount) -> Option<&str> {
+        account.quota_error.as_ref()?.code.as_deref()
+    }
+
+    #[test]
+    fn only_a_rejected_login_is_reported_as_invalid() {
+        let rejected = failed_usage(
+            r#"HTTP 403 {"type":"error","error":{"type":"permission_error","message":"Invalid authorization","details":{"error_code":"account_session_invalid"}}}"#,
+        );
+        assert_eq!(
+            desktop_web_usage_error_code(&rejected),
+            DESKTOP_SESSION_INVALID_CODE
+        );
+        assert!(desktop_web_usage_error_message(&rejected)
+            .unwrap()
+            .contains("登录已失效"));
+
+        for error in [
+            "请求失败: error sending request",
+            "HTTP 403 <title>Just a moment...</title>",
+            r#"HTTP 403 {"error":{"type":"permission_error","message":"Forbidden"}}"#,
+        ] {
+            assert_eq!(
+                desktop_web_usage_error_code(&failed_usage(error)),
+                DESKTOP_USAGE_FAILED_CODE
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrelated_failure_does_not_clear_a_rejected_login() {
+        let mut account = account();
+        set_desktop_usage_error(&mut account, DESKTOP_USAGE_FAILED_CODE, "offline".into());
+        assert_eq!(code(&account), Some(DESKTOP_USAGE_FAILED_CODE));
+        set_desktop_usage_error(&mut account, DESKTOP_SESSION_INVALID_CODE, "rejected".into());
+        assert_eq!(code(&account), Some(DESKTOP_SESSION_INVALID_CODE));
+        set_desktop_usage_error(&mut account, DESKTOP_USAGE_FAILED_CODE, "offline".into());
+        assert_eq!(code(&account), Some(DESKTOP_SESSION_INVALID_CODE));
+    }
 }

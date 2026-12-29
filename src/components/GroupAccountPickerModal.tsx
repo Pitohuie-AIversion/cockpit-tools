@@ -1,3 +1,6 @@
+import { DialogSurface } from './DialogFrame';
+import { ModalErrorMessage } from "./ModalErrorMessage";
+import { useDialogSession } from "../hooks/useDialogSession";
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { FolderPlus, Pencil, Search, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -15,7 +18,6 @@ import {
 } from '../utils/accountFilters'
 import { MultiSelectFilterDropdown } from './MultiSelectFilterDropdown'
 import { AccountTagFilterDropdown } from './AccountTagFilterDropdown'
-import { useEscClose } from '../hooks/useEscClose'
 import './GroupAccountPickerModal.css'
 
 interface GroupAccountPickerModalProps {
@@ -44,7 +46,6 @@ export function GroupAccountPickerModal({
   mode = 'edit',
 }: GroupAccountPickerModalProps) {
   const { t } = useTranslation()
-  useEscClose(isOpen, onClose)
   const isQuickAddMode = mode === 'addAccounts'
   const [query, setQuery] = useState('')
   const [groupName, setGroupName] = useState('')
@@ -55,16 +56,15 @@ export function GroupAccountPickerModal({
   const [error, setError] = useState('')
   const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null)
 
-  useEffect(() => {
-    if (!isOpen) return
+  useDialogSession(isOpen && targetGroup ? `${mode}:${targetGroup.id}` : null, () => {
     setQuery('')
     setGroupName(targetGroup?.name ?? '')
-    const validIds = new Set(accounts.map((a) => a.id))
-    setSelected(new Set((targetGroup?.accountIds ?? []).filter((id) => validIds.has(id))))
+    // Preserve persisted membership while account metadata is still loading.
+    setSelected(new Set(targetGroup?.accountIds ?? []))
     setFilterTypes([])
     setTagFilter([])
     setError('')
-  }, [isOpen, accounts, targetGroup])
+  })
 
   const groupsByAccountId = useMemo(() => {
     const result = new Map<string, AccountGroup[]>()
@@ -211,9 +211,9 @@ export function GroupAccountPickerModal({
 
   return (
     <div className="modal-overlay">
-      <div className="modal group-account-picker-modal" onClick={(event) => event.stopPropagation()}>
+      <DialogSurface onDismiss={onClose} aria-labelledby="account-group-picker-title" className="modal group-account-picker-modal" onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
-          <h2 className="group-account-picker-title">
+          <h2 id="account-group-picker-title" className="group-account-picker-title">
             {isQuickAddMode ? <FolderPlus size={18} /> : <Pencil size={18} />}
             <span>{isQuickAddMode ? t('accounts.groups.addAccounts') : t('accounts.groups.editTitle')}</span>
             {isQuickAddMode && (
@@ -324,7 +324,7 @@ export function GroupAccountPickerModal({
                         {maskAccountText(account.email)}
                       </span>
                       <div className="group-account-meta">
-                        <span className={`tier-badge ${tierBadge.className} group-account-tier-badge`}>
+                        <span className={`tier-badge ${tierBadge.className} group-account-tier-badge`} title={tierBadge.rawTier || tierBadge.label}>
                           {tierBadge.label}
                         </span>
                         {verificationBadge && (
@@ -357,7 +357,7 @@ export function GroupAccountPickerModal({
             )}
           </div>
 
-          {error && <div className="group-account-error">{error}</div>}
+          <ModalErrorMessage message={error} className="group-account-error" />
         </div>
 
         <div className="modal-footer group-account-picker-footer">
@@ -376,7 +376,7 @@ export function GroupAccountPickerModal({
                 : `${t('common.save')} (${selected.size})`}
           </button>
         </div>
-      </div>
+      </DialogSurface>
     </div>
   )
 }

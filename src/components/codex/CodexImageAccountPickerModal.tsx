@@ -1,3 +1,4 @@
+import "../../pages/CodexAccountDialogs.css";
 import {
   ArrowDown,
   ArrowDownWideNarrow,
@@ -219,7 +220,7 @@ export function CodexImageAccountPickerModal({
     <div className="modal-overlay" role="presentation">
       <div
         ref={dialog} tabIndex={-1}
-        className="modal-content codex-add-modal codex-oauth-binding-modal codex-image-account-picker"
+        className="modal-content codex-account-dialog codex-oauth-binding-modal codex-image-account-picker"
         role="dialog"
         aria-modal="true"
         aria-labelledby="codex-image-account-picker-title"
@@ -302,7 +303,7 @@ export function CodexImageAccountPickerModal({
                   <span>
                     {t(
                       "codex.deepSeek.start.pickerEmpty",
-                      "没有可用的生图来源。API Key 账号须包含上方所选完整型号；OAuth 仅支持 gpt-image-2 / gpt-image-2.5 的非 Free 账号。",
+                      "没有可用的生图来源。API Key 账号须包含上方所选完整型号；OAuth 支持原生 gpt-image-2 / gpt-image-2.5 / gpt-image-2.6 系列的非 Free 账号。",
                     )}
                   </span>
                 </div>
@@ -435,7 +436,7 @@ export function CodexImageAccountPickerModal({
                                   {emailText}
                                 </span>
                                 <span
-                                  className={`tier-badge codex-oauth-binding-row-plan ${
+                                  className={`tier-badge codex-account-plan-badge codex-oauth-binding-row-plan ${
                                     presentation.planClass || "unknown"
                                   }`}
                                   title={presentation.planLabel}
@@ -451,7 +452,7 @@ export function CodexImageAccountPickerModal({
                                     {t("codex.subscription.label", "有效期")}
                                   </span>
                                   <strong>{subscriptionInfo.valueText}</strong>
-                                  <span>{subscriptionInfo.detailText}</span>
+                                  {subscriptionInfo.detailText !== subscriptionInfo.valueText && <span>{subscriptionInfo.detailText}</span>}
                                 </span>}
                               </div>
                             </label>
@@ -464,7 +465,11 @@ export function CodexImageAccountPickerModal({
                                   ariaLabel={`${emailText}: ${t("codex.localAccess.imageAccounts.upstreamModel")}`}
                                   className="codex-image-account-model-select" menuClassName="codex-image-account-model-menu" menuWidth={290} menuMaxHeight={200}
                                   disabled={saving || !selected || !registry.ready}
-                                  onChange={(model) => { if (saving || !selected || !registry.ready) return; onClearError?.(); setDraftModels((models) => ({ ...models, [account.id]: model })); }}
+                                  onChange={(model) => {
+                                    if (saving || !selected || !registry.ready) return;
+                                    onClearError?.();
+                                    setDraftModels((models) => ({ ...models, [account.id]: model }));
+                                  }}
                                 />
                                 {selected && registry.ready && !resolveImageAccountModel(account, imageGenerationModel, draftModels, registry.deleted) && (
                                   <small className="codex-image-account-model-error" role="alert">{t("codex.localAccess.imageAccounts.modelRequired")}</small>
@@ -498,7 +503,7 @@ export function CodexImageAccountPickerModal({
         </div>
 
         {/* 操作区固定在底部：正文再长也能直接取消 / 保存。 */}
-        <div className="api-key-edit-actions codex-image-account-picker-actions">
+        <div className="modal-footer codex-image-account-picker-actions">
           {!waitingForModel && missingSpecificModel && <div className="codex-image-account-picker-model-hint">
             <span role="alert">{t("codex.localAccess.imageAccounts.missingModels", { count: missingModelIds.length })}</span>
             <button type="button" className="btn btn-secondary btn-sm" disabled={saving} onClick={locateMissingModel}>
@@ -520,7 +525,11 @@ export function CodexImageAccountPickerModal({
           </button>
           <button
             className="btn btn-primary"
-            onClick={() => { if (!saving && !waitingForModel && !missingSpecificModel) onConfirm(effectiveIds, selectedImageAccountModels(effectiveIds, accounts, imageGenerationModel, draftModels, registry.deleted)); }}
+            onClick={() => {
+              if (saving || waitingForModel || missingSpecificModel) return;
+              onClearError?.();
+              onConfirm(effectiveIds, selectedImageAccountModels(effectiveIds, accounts, imageGenerationModel, draftModels, registry.deleted));
+            }}
             disabled={saving || waitingForModel || missingSpecificModel}
           >
             {saving ? t("common.saving", "保存中...") : t("common.save", "保存")}

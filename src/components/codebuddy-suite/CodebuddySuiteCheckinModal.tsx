@@ -1,3 +1,4 @@
+import { CheckinAccountIdentity } from './CheckinAccountIdentity';
 /**
  * CodeBuddy Suite 签到弹窗
  *
@@ -9,12 +10,12 @@
  * - loading / error：查询中或查询失败
  */
 
-import { useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect, useMemo, type ComponentType } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import {
   X,
-  ChevronLeft,
+  AlertCircle,
   Gift,
   CheckCircle,
   XCircle,
@@ -29,27 +30,78 @@ import {
 } from 'lucide-react';
 import type { CodebuddySuiteAccountBase, WorkbuddyAccount } from '../../types/codebuddy-suite';
 import type { CheckinStatusResponse, CheckinResponse } from '../../types/codebuddy';
-import { useEscClose } from '../../hooks/useEscClose';
-import { WorkbuddyAutoCheckinConfigModal } from './WorkbuddyAutoCheckinConfigModal';
+import { useEscCloseTopmost } from '../../hooks/useEscClose';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
+import {
+  WorkbuddyAutoCheckinConfigModal,
+  type AutoCheckinConfigModalService,
+} from './WorkbuddyAutoCheckinConfigModal';
 import {
   getWorkbuddyAutoCheckinConfig,
   getWorkbuddyAutoCheckinConfigAsync,
   saveWorkbuddyAutoCheckinConfigAsync,
   WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT,
+  WORKBUDDY_AUTO_CHECKIN_STATUS_CHANGED_EVENT,
   WorkbuddyAutoCheckinConfig,
 } from '../../services/workbuddyAutoCheckinService';
 
+/** 自动签到配置的最小结构（WorkBuddy / MiniMax Code 均满足） */
+interface CheckinAutoCheckinConfig {
+  enabled: boolean;
+  startTime: string;
+  endTime: string;
+}
+
+/**
+ * 自动签到配置注入：默认沿用 WorkBuddy 的服务与配置弹窗，MiniMax Code 等平台
+ * 传入自己的实现即可复用同一套签到弹窗 UI。
+ */
+export interface CheckinAutoCheckinBinding {
+  getConfig: () => CheckinAutoCheckinConfig;
+  getConfigAsync: () => Promise<CheckinAutoCheckinConfig>;
+  saveConfigAsync: (config: CheckinAutoCheckinConfig) => Promise<void>;
+  changedEvent: string;
+  /** 后台自动签到确认状态事件（payload: Record<accountId, CheckinStatusResponse>） */
+  statusChangedEvent: string;
+  ConfigModal: ComponentType<any>;
+}
+
 interface CodebuddySuiteCheckinModalProps<TAccount extends CodebuddySuiteAccountBase> {
   accounts: TAccount[];
+  platform: 'workbuddy' | 'workbuddy_ai' | 'minimaxcode';
   getCheckinStatus: (accountId: string) => Promise<CheckinStatusResponse>;
   performCheckin: (accountId: string) => Promise<CheckinResponse>;
-  getDisplayEmail: (account: TAccount) => string;
+  /** 账号名解析（旧入口，保留给 WorkBuddy）；优先用 `displayEmailResolver` */
+  getDisplayEmail?: (account: TAccount) => string;
   onClose: () => void;
   onCheckinComplete?: () => void;
+  /** 弹窗标题中的平台名，默认 WorkBuddy（保持既有行为） */
+  platformLabel?: string;
+  /** i18n 命名空间前缀，默认 workbuddy（保持既有行为） */
+  i18nPrefix?: string;
+  /** 自动签到配置绑定，默认 WorkBuddy（保持既有行为） */
+  autoCheckin?: CheckinAutoCheckinBinding;
+  /**
+   * 账号名解析，默认按邮箱优先（WorkBuddy 行为）。MiniMax Code 的
+   * `/v1/api/user/info` 常常不返回邮箱，此时会显示 numeric realUserID，
+   * 因此它注入按用户名优先的解析器。
+   */
+  displayEmailResolver?: (account: TAccount) => string;
 }
 
 /** 与官方 WorkBuddy uiState 对齐 */
 type CheckinUiState = 'loading' | 'available' | 'claimed' | 'inactive' | 'error';
+
+/** 默认自动签到绑定：WorkBuddy（未注入 autoCheckin 时保持既有行为） */
+const WORKBUDDY_AUTO_CHECKIN_BINDING: CheckinAutoCheckinBinding = {
+  getConfig: getWorkbuddyAutoCheckinConfig,
+  getConfigAsync: getWorkbuddyAutoCheckinConfigAsync,
+  saveConfigAsync: (config) =>
+    saveWorkbuddyAutoCheckinConfigAsync(config as WorkbuddyAutoCheckinConfig),
+  changedEvent: WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT,
+  statusChangedEvent: WORKBUDDY_AUTO_CHECKIN_STATUS_CHANGED_EVENT,
+  ConfigModal: WorkbuddyAutoCheckinConfigModal,
+};
 
 interface AccountCheckinState {
   status: CheckinStatusResponse | null;
@@ -87,35 +139,57 @@ function emptyAccountState(uiState: CheckinUiState = 'loading'): AccountCheckinS
 
 export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccountBase>({
   accounts,
+  platform,
   getCheckinStatus,
   performCheckin,
   getDisplayEmail,
   onClose,
   onCheckinComplete,
+  platformLabel = 'WorkBuddy',
+  i18nPrefix = 'workbuddy',
+  autoCheckin,
+  displayEmailResolver,
 }: CodebuddySuiteCheckinModalProps<TAccount>) {
+  const resolveDisplayEmail = displayEmailResolver ?? getDisplayEmail ?? getAccountDisplayEmail;
   const { t } = useTranslation();
-  useEscClose(true, onClose);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [accountStates, setAccountStates] = useState<Record<string, AccountCheckinState>>({});
   const [checkAllLoading, setCheckAllLoading] = useState(false);
   const [refreshLoading, setRefreshLoading] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
-  const [autoCheckinConfig, setAutoCheckinConfig] = useState<WorkbuddyAutoCheckinConfig>(() =>
-    getWorkbuddyAutoCheckinConfig(),
+  useEscCloseTopmost(true, onClose, dialogRef);
+  useModalFocusTrap(dialogRef, true, true, !showConfigModal);
+  const autoCheckinBinding: CheckinAutoCheckinBinding =
+    autoCheckin ?? WORKBUDDY_AUTO_CHECKIN_BINDING;
+  const [autoCheckinConfig, setAutoCheckinConfig] = useState<CheckinAutoCheckinConfig>(() =>
+    autoCheckinBinding.getConfig(),
   );
+  // 后台自动签到已确认的今日状态（带 revision）：只拦事件之前发起的旧查询，
+  // 事件之后的新查询（包括跨午夜的次日刷新）照常生效，与 Trae 弹窗同构。
+  const confirmedRevisionRef = useRef(0);
+  const confirmedStatusesRef = useRef<
+    Record<string, { status: CheckinStatusResponse; revision: number }>
+  >({});
+  const confirmedFor = (accountId: string, readRevision: number) => {
+    const confirmed = confirmedStatusesRef.current[accountId];
+    return confirmed && confirmed.revision > readRevision
+      ? confirmed.status
+      : undefined;
+  };
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     const handleConfigChange = () => {
-      void getWorkbuddyAutoCheckinConfigAsync().then((nextConfig) => {
+      void autoCheckinBinding.getConfigAsync().then((nextConfig) => {
         if (!disposed) {
           setAutoCheckinConfig(nextConfig);
         }
       });
     };
     handleConfigChange();
-    window.addEventListener(WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT, handleConfigChange);
-    void listen(WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT, handleConfigChange)
+    window.addEventListener(autoCheckinBinding.changedEvent, handleConfigChange);
+    void listen(autoCheckinBinding.changedEvent, handleConfigChange)
       .then((stopListening) => {
         if (disposed) {
           stopListening();
@@ -124,14 +198,14 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
         }
       })
       .catch((err) => {
-        console.warn('[WorkbuddyAutoCheckin] 监听后端签到配置事件失败:', err);
+        console.warn('[CheckinAutoCheckin] 监听后端签到配置事件失败:', err);
       });
     return () => {
       disposed = true;
       unlisten?.();
-      window.removeEventListener(WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT, handleConfigChange);
+      window.removeEventListener(autoCheckinBinding.changedEvent, handleConfigChange);
     };
-  }, []);
+  }, [autoCheckinBinding]);
 
   useEffect(() => {
     if (accounts.length > 0) {
@@ -160,7 +234,53 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
     [],
   );
 
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<Record<string, CheckinStatusResponse>>(
+      autoCheckinBinding.statusChangedEvent,
+      (event) => {
+        if (disposed || !event.payload) {
+          return;
+        }
+        const visibleIds = new Set(accounts.map((account) => account.id));
+        for (const [accountId, status] of Object.entries(event.payload)) {
+          if (!status?.today_checked_in || !visibleIds.has(accountId)) {
+            continue;
+          }
+          confirmedStatusesRef.current[accountId] = {
+            status,
+            revision: ++confirmedRevisionRef.current,
+          };
+          updateAccountState(accountId, {
+            status,
+            uiState: 'claimed',
+            error: null,
+            checkingIn: false,
+          });
+        }
+      },
+    )
+      .then((stopListening) => {
+        if (disposed) {
+          stopListening();
+        } else {
+          unlisten = stopListening;
+        }
+      })
+      .catch((err) => {
+        console.warn('[CheckinAutoCheckin] 监听后台签到状态事件失败:', err);
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // updateAccountState 是稳定 useCallback；绑定引用由调用方保持稳定
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoCheckinBinding, accounts, updateAccountState]);
+
   const fetchAllStatus = useCallback(async () => {
+    const readRevision = confirmedRevisionRef.current;
     setRefreshLoading(true);
     const newStates: Record<string, AccountCheckinState> = {};
 
@@ -174,14 +294,28 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
       accounts.map(async (account) => {
         try {
           const status = await getCheckinStatus(account.id);
+          const confirmed = confirmedFor(account.id, readRevision);
+          const effective =
+            confirmed && !status.today_checked_in ? confirmed : status;
           newStates[account.id] = {
-            status,
-            uiState: resolveUiState(status),
+            status: effective,
+            uiState: resolveUiState(effective),
             checkingIn: false,
             error: null,
             checkinResult: null,
           };
         } catch (err: unknown) {
+          const confirmed = confirmedFor(account.id, readRevision);
+          if (confirmed) {
+            newStates[account.id] = {
+              status: confirmed,
+              uiState: 'claimed',
+              checkingIn: false,
+              error: null,
+              checkinResult: null,
+            };
+            return;
+          }
           const message = err instanceof Error ? err.message : String(err);
           newStates[account.id] = {
             status: null,
@@ -194,23 +328,50 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
       }),
     );
 
+    for (const accountId of Object.keys(newStates)) {
+      const confirmed = confirmedFor(accountId, readRevision);
+      if (confirmed && !newStates[accountId].status?.today_checked_in) {
+        newStates[accountId] = {
+          status: confirmed,
+          uiState: 'claimed',
+          checkingIn: false,
+          error: null,
+          checkinResult: newStates[accountId].checkinResult,
+        };
+      }
+    }
     setAccountStates({ ...newStates });
     setRefreshLoading(false);
   }, [accounts, getCheckinStatus]);
 
   const refreshOneStatus = useCallback(
     async (accountId: string, keepResult?: CheckinResponse | null) => {
+      const readRevision = confirmedRevisionRef.current;
       try {
         const status = await getCheckinStatus(accountId);
+        const confirmed = confirmedFor(accountId, readRevision);
+        const effective =
+          confirmed && !status.today_checked_in ? confirmed : status;
         updateAccountState(accountId, {
-          status,
-          uiState: resolveUiState(status),
+          status: effective,
+          uiState: resolveUiState(effective),
           error: null,
           checkinResult: keepResult ?? null,
           checkingIn: false,
         });
         return status;
       } catch (err: unknown) {
+        const confirmed = confirmedFor(accountId, readRevision);
+        if (confirmed) {
+          updateAccountState(accountId, {
+            status: confirmed,
+            uiState: 'claimed',
+            error: null,
+            checkinResult: keepResult ?? null,
+            checkingIn: false,
+          });
+          return confirmed;
+        }
         const message = err instanceof Error ? err.message : String(err);
         updateAccountState(accountId, {
           checkingIn: false,
@@ -338,25 +499,19 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
   const inactiveCount = Object.values(accountStates).filter(
     (s) => s.uiState === 'inactive',
   ).length;
-  const platformLabel = 'WorkBuddy';
 
   return (
     <div className="modal-overlay">
-      <div className="modal-content checkin-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef} className="modal-content checkin-modal"
+        role="dialog" aria-modal="true" aria-labelledby="daily-checkin-title" tabIndex={-1}
+      >
         <div className="modal-header">
-          <button
-            className="btn btn-secondary icon-only"
-            onClick={onClose}
-            title={t('common.back', '返回')}
-            aria-label={t('common.back', '返回')}
-          >
-            <ChevronLeft size={14} />
-          </button>
-          <h2>
-            <CalendarCheck size={20} /> {t('workbuddy.checkin.modalTitle', '每日签到')} -{' '}
+          <h2 id="daily-checkin-title">
+            <CalendarCheck size={20} /> {t(`${i18nPrefix}.checkin.modalTitle`, '每日签到')} -{' '}
             {platformLabel}
           </h2>
-          <button className="modal-close" onClick={onClose}>
+          <button aria-label={t('common.close')} className="modal-close" onClick={onClose}>
             <X size={18} />
           </button>
         </div>
@@ -365,16 +520,16 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
           <div className="checkin-summary">
             <span className="checkin-stat checked">
               <CheckCircle size={14} /> {claimedCount}{' '}
-              {t('workbuddy.checkin.checkedIn', '已签到')}
+              {t(`${i18nPrefix}.checkin.checkedIn`, '已签到')}
             </span>
             <span className="checkin-stat unchecked">
               <XCircle size={14} /> {availableCount}{' '}
-              {t('workbuddy.checkin.notCheckedIn', '未签到')}
+              {t(`${i18nPrefix}.checkin.notCheckedIn`, '未签到')}
             </span>
             {inactiveCount > 0 && (
               <span className="checkin-stat inactive">
                 <Ban size={14} /> {inactiveCount}{' '}
-                {t('workbuddy.checkin.inactive', '不可用')}
+                {t(`${i18nPrefix}.checkin.inactive`, '不可用')}
               </span>
             )}
             <span
@@ -393,22 +548,22 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
               title={
                 autoCheckinConfig.enabled
                   ? t(
-                      'workbuddy.checkin.autoCheckinEnabledHint',
+                      `${i18nPrefix}.checkin.autoCheckinEnabledHint`,
                       '自动签到已开启：将在 {{start}} 至 {{end}} 随机签到（点击设置）',
                       {
                         start: autoCheckinConfig.startTime,
                         end: autoCheckinConfig.endTime,
                       },
                     )
-                  : t('workbuddy.checkin.autoCheckinDisabledHint', '自动签到未开启（点击设置）')
+                  : t(`${i18nPrefix}.checkin.autoCheckinDisabledHint`, '自动签到未开启（点击设置）')
               }
             >
               <Clock size={14} />
               {autoCheckinConfig.enabled
-                ? `${t('workbuddy.checkin.autoCheckinLabel', '自动签到')} (${
+                ? `${t(`${i18nPrefix}.checkin.autoCheckinLabel`, '自动签到')} (${
                     autoCheckinConfig.startTime
                   }-${autoCheckinConfig.endTime})`
-                : t('workbuddy.checkin.autoCheckinOff', '自动签到未开启')}
+                : t(`${i18nPrefix}.checkin.autoCheckinOff`, '自动签到未开启')}
             </span>
           </div>
           <div className="checkin-actions">
@@ -422,7 +577,7 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
               ) : (
                 <RefreshCw size={14} />
               )}
-              {t('workbuddy.checkin.refreshStatus', '刷新状态')}
+              {t(`${i18nPrefix}.checkin.refreshStatus`, '刷新状态')}
             </button>
             <button
               className="btn btn-primary btn-sm"
@@ -434,7 +589,7 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
               ) : (
                 <Gift size={14} />
               )}
-              {t('workbuddy.checkin.checkAll', '一键签到')}
+              {t(`${i18nPrefix}.checkin.checkAll`, '一键签到')}
             </button>
           </div>
         </div>
@@ -442,13 +597,13 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
         <div className="modal-body checkin-modal-body">
           {accounts.length === 0 ? (
             <div className="checkin-empty">
-              {t('workbuddy.checkin.noAccounts', '暂无账号')}
+              {t(`${i18nPrefix}.checkin.noAccounts`, '暂无账号')}
             </div>
           ) : (
             <div className="checkin-account-list">
               {accounts.map((account) => {
                 const state = accountStates[account.id];
-                const displayEmail = getDisplayEmail(account);
+                const displayEmail = resolveDisplayEmail(account);
                 const uiState: CheckinUiState = state?.uiState ?? 'loading';
                 const isCheckingIn = state?.checkingIn ?? false;
                 const isClaimed = uiState === 'claimed';
@@ -474,43 +629,39 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
                       isInactive ? 'inactive' : ''
                     }`}
                   >
-                    <div className="checkin-account-info">
-                      <span className="checkin-account-name" title={displayEmail}>
-                        {displayEmail}
-                      </span>
-                    </div>
+                    <CheckinAccountIdentity platform={platform} account={account} name={displayEmail} />
 
                     <div className="checkin-account-status">
                       {isLoading ? (
                         <span className="checkin-status-unknown">
-                          {t('workbuddy.checkin.querying', '查询中...')}
+                          {t(`${i18nPrefix}.checkin.querying`, '查询中...')}
                         </span>
                       ) : isError ? (
                         <span className="checkin-status-no">
                           <XCircle size={16} />
-                          {t('workbuddy.checkin.queryFailed', '状态查询失败')}
+                          {t(`${i18nPrefix}.checkin.queryFailed`, '状态查询失败')}
                         </span>
                       ) : isClaimed ? (
                         <span className="checkin-status-yes">
                           <CheckCircle size={16} />
-                          {t('workbuddy.checkin.checkedIn', '已签到')}
+                          {t(`${i18nPrefix}.checkin.checkedIn`, '已签到')}
                         </span>
                       ) : isAvailable ? (
                         <span className="checkin-status-no">
                           <XCircle size={16} />
-                          {t('workbuddy.checkin.notCheckedIn', '未签到')}
+                          {t(`${i18nPrefix}.checkin.notCheckedIn`, '未签到')}
                         </span>
                       ) : (
                         <span className="checkin-status-unknown">
                           <Ban size={16} />
-                          {t('workbuddy.checkin.inactive', '不可用')}
+                          {t(`${i18nPrefix}.checkin.inactive`, '不可用')}
                         </span>
                       )}
 
                       {showMeta && streakDays > 0 && (
                         <span className="checkin-streak-badge">
                           <Flame size={12} />
-                          {t('workbuddy.checkin.streakDays', '{{days}} 天', {
+                          {t(`${i18nPrefix}.checkin.streakDays`, '{{days}} 天', {
                             days: streakDays,
                           })}
                         </span>
@@ -531,11 +682,11 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
                           <Trophy size={12} />
                           {isStreakDay
                             ? t(
-                                'workbuddy.checkin.streakRewardToday',
+                                `${i18nPrefix}.checkin.streakRewardToday`,
                                 '今日可获得大礼包!',
                               )
                             : t(
-                                'workbuddy.checkin.streakRewardCountdown',
+                                `${i18nPrefix}.checkin.streakRewardCountdown`,
                                 '再签 {{days}} 天获大礼包',
                                 { days: nextStreakDay },
                               )}
@@ -545,22 +696,17 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
 
                     <div className="checkin-account-action">
                       {isCheckingIn ? (
-                        <button className="btn btn-primary btn-sm" disabled>
+                        <button className="btn btn-secondary btn-sm" disabled>
                           <Loader2 size={14} className="animate-spin" />
-                          {t('workbuddy.checkin.button.loading', '签到中...')}
-                        </button>
-                      ) : isClaimed ? (
-                        <button className="btn btn-ghost btn-sm" disabled>
-                          <CheckCircle size={14} />
-                          {t('workbuddy.checkin.claimed', '已领取')}
+                          {t(`${i18nPrefix}.checkin.button.loading`, '签到中...')}
                         </button>
                       ) : isAvailable ? (
                         <button
-                          className="btn btn-primary btn-sm"
+                          className="btn btn-secondary btn-sm"
                           onClick={() => void handleSingleCheckin(account.id)}
                         >
                           <Gift size={14} />
-                          {t('workbuddy.checkin.button', '签到')}
+                          {t(`${i18nPrefix}.checkin.button`, '签到')}
                         </button>
                       ) : isError ? (
                         <button
@@ -568,20 +714,15 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
                           onClick={() => void refreshOneStatus(account.id)}
                         >
                           <RefreshCw size={14} />
-                          {t('workbuddy.checkin.retry', '重试')}
+                          {t(`${i18nPrefix}.checkin.retry`, '重试')}
                         </button>
-                      ) : (
-                        <button className="btn btn-ghost btn-sm" disabled>
-                          <Ban size={14} />
-                          {t('workbuddy.checkin.inactive', '不可用')}
-                        </button>
-                      )}
+                      ) : null}
                     </div>
 
                     {isInactive && !isError && (
                       <div className="checkin-account-info-msg">
                         {t(
-                          'workbuddy.checkin.inactiveHint',
+                          `${i18nPrefix}.checkin.inactiveHint`,
                           '签到活动未开启或不适用当前账号',
                         )}
                       </div>
@@ -590,9 +731,11 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
                     {state?.checkinResult && state.checkinResult.success && (
                       <div className="checkin-account-success">
                         <CheckCircle size={14} />
-                        {t('workbuddy.checkin.success', '签到成功！连续签到 {{days}} 天', {
-                          days: state.status?.streak_days ?? 0,
-                        })}
+                        {state.checkinResult.already_claimed
+                          ? t(`${i18nPrefix}.checkin.claimed`, '已领取')
+                          : t(`${i18nPrefix}.checkin.success`, '签到成功！连续签到 {{days}} 天', {
+                            days: state.status?.streak_days ?? 0,
+                          })}
                       </div>
                     )}
 
@@ -604,7 +747,10 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
                         </div>
                       )}
 
-                    {(state?.checkinResult?.credit != null ||
+                    {state?.checkinResult?.warning && <div className="checkin-account-info-msg" role="status">
+                      <AlertCircle size={12} /> {state.checkinResult.warning}
+                    </div>}
+                    {!state?.checkinResult?.already_claimed && (state?.checkinResult?.credit != null ||
                       state?.checkinResult?.reward) && (
                       <div className="checkin-reward-badge">
                         <Trophy size={12} />
@@ -620,7 +766,7 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
 
                     {showMeta && checkinDates && checkinDates.length > 0 && (
                       <div className="checkin-dates">
-                        {t('workbuddy.checkin.recentDates', '近期签到：')}
+                        {t(`${i18nPrefix}.checkin.recentDates`, '近期签到：')}
                         {checkinDates.slice(0, 5).map((d) => (
                           <span key={d} className="checkin-date-tag">
                             {d}
@@ -651,12 +797,12 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
 
         <div className="modal-footer checkin-modal-footer">
           <button
-            className="btn btn-secondary icon-only"
+            className="btn btn-secondary"
             onClick={() => setShowConfigModal(true)}
-            title={t('workbuddy.checkin.autoCheckinSettings', '自动签到设置')}
-            aria-label={t('workbuddy.checkin.autoCheckinSettings', '自动签到设置')}
+            title={t(`${i18nPrefix}.checkin.autoCheckinSettings`, '自动签到设置')}
+            aria-label={t(`${i18nPrefix}.checkin.autoCheckinSettings`, '自动签到设置')}
           >
-            <Settings size={14} />
+            <Settings size={14} /> {t(`${i18nPrefix}.checkin.autoCheckinSettings`, '自动签到设置')}
           </button>
           <button className="btn btn-secondary" onClick={onClose}>
             {t('common.close', '关闭')}
@@ -664,10 +810,10 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
         </div>
 
         {showConfigModal && (
-          <WorkbuddyAutoCheckinConfigModal
+          <autoCheckinBinding.ConfigModal
             config={autoCheckinConfig}
-            onSave={async (newConfig) => {
-              await saveWorkbuddyAutoCheckinConfigAsync(newConfig);
+            onSave={async (newConfig: CheckinAutoCheckinConfig) => {
+              await autoCheckinBinding.saveConfigAsync(newConfig);
               setAutoCheckinConfig(newConfig);
             }}
             onClose={() => setShowConfigModal(false)}
@@ -680,7 +826,14 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
 
 // 便捷导出：WorkBuddy 签到弹窗
 import * as workbuddyService from '../../services/workbuddyService';
+import * as workbuddyAiService from '../../services/workbuddyAiService';
+import * as workbuddyAiAutoCheckinService from '../../services/workbuddyAiAutoCheckinService';
+import * as minimaxCodeService from '../../services/minimaxCodeService';
+import * as minimaxCodeAutoCheckinService from '../../services/minimaxCodeAutoCheckinService';
+import type { MinimaxCodeAccount } from '../../types/minimaxCode';
+import { MinimaxCodeAutoCheckinConfigModal } from './MinimaxCodeAutoCheckinConfigModal';
 import { getAccountDisplayEmail } from '../../utils/codebuddy-suite';
+import { getMinimaxCodeAccountDisplayEmail } from '../../types/minimaxCode';
 export function WorkbuddyCheckinModal({
   accounts,
   onClose,
@@ -692,12 +845,145 @@ export function WorkbuddyCheckinModal({
 }) {
   return (
     <CodebuddySuiteCheckinModal
+      platform="workbuddy"
       accounts={accounts}
       getCheckinStatus={workbuddyService.getCheckinStatusWorkbuddy}
       performCheckin={workbuddyService.checkinWorkbuddy}
+      onClose={onClose}
+      onCheckinComplete={onCheckinComplete}
+    />
+  );
+}
+
+const WORKBUDDY_AI_CONFIG_MODAL_SERVICE: AutoCheckinConfigModalService = {
+  getLogsAsync: workbuddyAiAutoCheckinService.getWorkbuddyAiAutoCheckinLogsAsync,
+  clearLogs: workbuddyAiAutoCheckinService.clearWorkbuddyAiAutoCheckinLogs,
+  runCycle: workbuddyAiAutoCheckinService.runWorkbuddyAiAutoCheckinCycleIfNeeded,
+  logsChangedEvent:
+    workbuddyAiAutoCheckinService.WORKBUDDY_AI_AUTO_CHECKIN_LOGS_CHANGED_EVENT,
+  logLabel: 'WorkBuddy AI Checkin',
+};
+
+function WorkbuddyAiAutoCheckinConfigModal({
+  config,
+  onSave,
+  onClose,
+}: {
+  config: workbuddyAiAutoCheckinService.WorkbuddyAiAutoCheckinConfig;
+  onSave: (
+    newConfig: workbuddyAiAutoCheckinService.WorkbuddyAiAutoCheckinConfig,
+  ) => Promise<void>;
+  onClose: () => void;
+}) {
+  return (
+    <WorkbuddyAutoCheckinConfigModal
+      config={config}
+      onSave={onSave}
+      onClose={onClose}
+      service={WORKBUDDY_AI_CONFIG_MODAL_SERVICE}
+    />
+  );
+}
+
+export function WorkbuddyAiCheckinModal({
+  accounts,
+  onClose,
+  onCheckinComplete,
+}: {
+  accounts: WorkbuddyAccount[];
+  onClose: () => void;
+  onCheckinComplete?: () => void;
+}) {
+  const autoCheckin = useMemo<CheckinAutoCheckinBinding>(
+    () => ({
+      getConfig: workbuddyAiAutoCheckinService.getWorkbuddyAiAutoCheckinConfig,
+      getConfigAsync:
+        workbuddyAiAutoCheckinService.getWorkbuddyAiAutoCheckinConfigAsync,
+      saveConfigAsync:
+        workbuddyAiAutoCheckinService.saveWorkbuddyAiAutoCheckinConfigAsync,
+      changedEvent:
+        workbuddyAiAutoCheckinService.WORKBUDDY_AI_AUTO_CHECKIN_CONFIG_CHANGED_EVENT,
+      statusChangedEvent:
+        workbuddyAiAutoCheckinService.WORKBUDDY_AI_AUTO_CHECKIN_STATUS_CHANGED_EVENT,
+      ConfigModal: WorkbuddyAiAutoCheckinConfigModal,
+    }),
+    [],
+  );
+
+  return (
+    <CodebuddySuiteCheckinModal
+      platform="workbuddy_ai"
+      accounts={accounts}
+      getCheckinStatus={workbuddyAiService.getCheckinStatusWorkbuddyAi}
+      performCheckin={workbuddyAiService.checkinWorkbuddyAi}
       getDisplayEmail={getAccountDisplayEmail}
       onClose={onClose}
       onCheckinComplete={onCheckinComplete}
+      platformLabel="WorkBuddy AI"
+      autoCheckin={autoCheckin}
+    />
+  );
+}
+
+// 便捷导出：MiniMax Code 签到弹窗
+export function MinimaxCodeCheckinModal({
+  accounts,
+  onClose,
+  onCheckinComplete,
+}: {
+  accounts: MinimaxCodeAccount[];
+  onClose: () => void;
+  onCheckinComplete?: () => void;
+}) {
+  // 绑定对象需保持引用稳定，否则共享弹窗的配置监听 effect 会每帧重跑。
+  const autoCheckin = useMemo<CheckinAutoCheckinBinding>(
+    () => ({
+      getConfig: minimaxCodeAutoCheckinService.getMinimaxCodeAutoCheckinConfig,
+      getConfigAsync: minimaxCodeAutoCheckinService.getMinimaxCodeAutoCheckinConfigAsync,
+      saveConfigAsync: minimaxCodeAutoCheckinService.saveMinimaxCodeAutoCheckinConfigAsync,
+      changedEvent:
+        minimaxCodeAutoCheckinService.MINIMAX_CODE_AUTO_CHECKIN_CONFIG_CHANGED_EVENT,
+      statusChangedEvent:
+        minimaxCodeAutoCheckinService.MINIMAX_CODE_AUTO_CHECKIN_STATUS_CHANGED_EVENT,
+      ConfigModal: MinimaxCodeAutoCheckinConfigModal,
+    }),
+    [],
+  );
+
+  return (
+    <CodebuddySuiteCheckinModal
+      platform="minimaxcode"
+      accounts={accounts}
+      displayEmailResolver={getMinimaxCodeAccountDisplayEmail}
+      getCheckinStatus={async (accountId) => {
+        const status = await minimaxCodeService.getCheckinStatusMinimaxCode(accountId);
+        return {
+          today_checked_in: status.todayCheckedIn,
+          active: status.active,
+          streak_days: status.streakDays,
+          daily_credit: status.points,
+          today_credit: null,
+          next_streak_day: null,
+          is_streak_day: null,
+          checkin_dates: null,
+          streak_bonus_days: null,
+          streak_bonus_credit: null,
+        };
+      }}
+      performCheckin={async (accountId) => {
+        const result = await minimaxCodeService.checkinMinimaxCode(accountId);
+        return {
+          ...result,
+          already_claimed: result.alreadyClaimed ?? false,
+          streak_days: result.streakDays ?? null,
+        } as unknown as CheckinResponse;
+      }}
+      getDisplayEmail={getAccountDisplayEmail}
+      onClose={onClose}
+      onCheckinComplete={onCheckinComplete}
+      platformLabel="MiniMax Code"
+      i18nPrefix="minimaxCode"
+      autoCheckin={autoCheckin}
     />
   );
 }

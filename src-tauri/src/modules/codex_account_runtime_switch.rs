@@ -19,6 +19,7 @@ async fn perform_managed_token_refresh(
     mut account: CodexAccount,
     reason: &str,
     force: bool,
+    allow_transient_fallback: bool,
 ) -> Result<CodexAccount, String> {
     crate::modules::codex_auth_diagnostic::log_event(
         "managed_token_refresh_start",
@@ -111,13 +112,19 @@ async fn perform_managed_token_refresh(
                     "refresh_error_kind": format!("{:?}", classify_refresh_error(&err)),
                 }),
             );
-            if !force && is_refresh_token_reused_error(&err) {
-                // refresh_token_reused 只表示本次自动轮换没有成功，不再把账号写成
-                // requires_reauth，也不阻断切号/启动；让官方客户端和真实 API 请求
-                // 自己决定当前凭据是否仍可用。预览页 force=true 仍会把明确错误返回给用户。
+            if allow_transient_fallback
+                && !force
+                && !account.requires_reauth
+                && !account_has_remote_api_auth_rejection(&account)
+                && can_reuse_codex_access_token(
+                    &account.tokens.access_token,
+                    &err,
+                    chrono::Utc::now().timestamp(),
+                )
+            {
                 logger::log_warn(&format!(
-                    "Codex 自动刷新遇到 refresh_token_reused，忽略账号状态与切号限制: account_id={}, reason={}",
-                    account.id, reason
+                    "Codex 提前续期暂时失败，继续使用仍有效的 access_token: account_id={}, reason={}, error={}",
+                    account.id, reason, err
                 ));
                 return Ok(account);
             }
@@ -155,13 +162,24 @@ async fn validate_managed_account_for_client_locked(
             account.id, error
         ));
     }
-    if account.requires_reauth {
+    let access_expired =
+        !codex_oauth::is_access_token_usable_for_client(&account.tokens.access_token);
+    // Keep the stored reauthorization status for the next refresh while the
+    // current access token is still usable for this launch.
+    if account.requires_reauth
+        && (access_expired
+            || !account
+                .reauth_reason
+                .as_deref()
+                .is_some_and(is_refresh_grant_only_failure)
+            || account_has_remote_api_auth_rejection(&account))
+    {
         return Err(account
             .reauth_reason
             .clone()
             .unwrap_or_else(|| "账号需要重新授权".to_string()));
     }
-    if codex_oauth::is_token_expired(&account.tokens.access_token) {
+    if access_expired {
         return Err("access_token 已过期，无法启动，请重新授权".to_string());
     }
     reject_known_access_token_revocation(&account)?;
@@ -260,7 +278,7 @@ async fn refresh_managed_account_locked(
         return finish_managed_runtime_account_refresh(account, validate_for_client);
     }
 
-    let account = perform_managed_token_refresh(account, reason, force).await?;
+    let account = perform_managed_token_refresh(account, reason, force, true).await?;
     finish_managed_runtime_account_refresh(account, validate_for_client)
 }
 
@@ -383,23 +401,37 @@ pub async fn force_refresh_managed_account_after_observed(
         .await
 }
 
-pub async fn keepalive_managed_account(
+pub(crate) enum CodexKeepaliveOutcome {
+    Unchanged,
+    Updated(CodexAccount),
+    DeferredToDefaultProfile,
+}
+
+fn default_profile_uses_keepalive_token(profile: &Path, refresh_token: &str) -> bool {
+    !refresh_token.trim().is_empty()
+        && read_official_oauth_tokens(profile)
+            .and_then(|tokens| tokens.refresh_token)
+            .as_deref()
+            == Some(refresh_token)
+}
+
+pub(crate) async fn keepalive_managed_account(
     account_id: &str,
     reason: &str,
-) -> Result<CodexAccount, String> {
+) -> Result<CodexKeepaliveOutcome, String> {
     let lock = codex_token_lock_for(account_id);
     let _guard = lock.lock().await;
     let mut account =
         load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
     if account.is_api_key_auth() || account.is_agent_identity_auth() {
-        return Ok(account);
+        return Ok(CodexKeepaliveOutcome::Unchanged);
     }
     if !is_managed_auth_refresh_due(&account) {
-        return Ok(account);
+        return Ok(CodexKeepaliveOutcome::Unchanged);
     }
     let Some(_file_guard) = try_acquire_codex_token_refresh_file_lock(account_id, reason).await?
     else {
-        return Ok(account);
+        return Ok(CodexKeepaliveOutcome::Unchanged);
     };
     let official_runtime_has_account = running_codex_oauth_account_ids()
         .map(|account_ids| account_ids.contains(&account.id))
@@ -409,12 +441,13 @@ pub async fn keepalive_managed_account(
     } else {
         sync_account_from_authority_sources(&mut account)
     };
-    if let Err(err) = sync_result {
+    let synced = sync_result.unwrap_or_else(|err| {
         logger::log_warn(&format!(
             "Codex 保活同步官方凭证失败，继续使用账号库: account_id={}, error={}",
             account.id, err
         ));
-    }
+        false
+    });
     clear_refresh_token_reused_state(&mut account)?;
     if let Err(err) = clear_stale_missing_refresh_token_reauth(&mut account) {
         logger::log_warn(&format!(
@@ -429,10 +462,28 @@ pub async fn keepalive_managed_account(
             .unwrap_or_else(|| "账号需要重新登录".to_string()));
     }
     if !is_managed_auth_refresh_due(&account) {
-        return Ok(account);
+        return Ok(if synced {
+            CodexKeepaliveOutcome::Updated(account)
+        } else {
+            CodexKeepaliveOutcome::Unchanged
+        });
     }
 
-    perform_managed_token_refresh(account, reason, false).await
+    // The default CLI/app-server may start after this job and reuse the token
+    // still in its auth store. Give that client ownership of the shared chain.
+    let refresh_token = account.tokens.refresh_token.clone().unwrap_or_default();
+    let default_profile_owns_token = tauri::async_runtime::spawn_blocking(move || {
+        default_profile_uses_keepalive_token(&get_codex_home(), &refresh_token)
+    })
+    .await
+    .map_err(|err| format!("读取 Codex 默认配置凭据任务失败: {}", err))?;
+    if default_profile_owns_token {
+        return Ok(CodexKeepaliveOutcome::DeferredToDefaultProfile);
+    }
+
+    perform_managed_token_refresh(account, reason, false, false)
+        .await
+        .map(CodexKeepaliveOutcome::Updated)
 }
 
 pub async fn execute_with_managed_account_projection<R, F>(
@@ -686,6 +737,9 @@ pub async fn prepare_account_for_injection(account_id: &str) -> Result<CodexAcco
 pub async fn prepare_account_for_injection_from_store(
     account_id: &str,
 ) -> Result<CodexAccount, String> {
+    if let Some(account) = load_account(account_id) {
+        reject_chatgpt_plan_client_injection(&account)?;
+    }
     ensure_managed_account_fresh(account_id).await
 }
 
@@ -701,15 +755,19 @@ fn switch_account_with_prepared(
         account_for_write.email,
         codex_home.display()
     ));
-    write_prepared_account_bundle_to_dir(&codex_home, &account_for_write)?;
+    if acp_source(&account_for_write).is_none() {
+        write_prepared_account_bundle_to_dir(&codex_home, &account_for_write)?;
+    }
     logger::log_info(&format!(
         "[Codex切号] 已替换目录登录信息: target_dir={}, target_file={}",
         codex_home.display(),
         auth_path.display()
     ));
-    sync_default_codex_account_to_wsl(&account_for_write.id, |wsl_dir| {
-        write_prepared_account_bundle_to_dir(wsl_dir, &account_for_write)
-    });
+    if acp_source(&account_for_write).is_none() {
+        sync_default_codex_account_to_wsl(&account_for_write.id, |wsl_dir| {
+            write_prepared_account_bundle_to_dir(wsl_dir, &account_for_write)
+        });
+    }
 
     // 更新索引中的 current_account_id
     let mut index = load_account_index();
@@ -719,6 +777,7 @@ fn switch_account_with_prepared(
     // 更新账号的 last_used
     let mut updated_account = account_for_write.clone();
     updated_account.update_last_used();
+    updated_account.last_switched_at = Some(updated_account.last_used);
     save_account(&updated_account)?;
 
     logger::log_info(&format!("已切换到 Codex 账号: {}", updated_account.email));
@@ -729,15 +788,21 @@ fn switch_account_with_prepared(
 async fn activate_provider_gateway_after_switch_if_needed(
     base_dir: &Path,
     account: &CodexAccount,
+    prepared_oauth: Option<&CodexAccount>,
 ) -> Result<(), String> {
     if crate::modules::codex_local_access::account_requires_provider_gateway(account) {
         logger::log_info(&format!(
-            "[Codex切号] API Key 账号启用本地供应商网关: account_id={}, target_dir={}",
+            "[Codex切号] 准备实例供应商网关配置: account_id={}, target_dir={}",
             account.id,
             base_dir.display()
         ));
-        crate::modules::codex_local_access::ensure_provider_gateway_for_dir(base_dir, &account.id)
-            .await?;
+        crate::modules::codex_local_access::activate_provider_gateway_for_dir_with_prepared_oauth(
+            base_dir,
+            &account.id,
+            prepared_oauth,
+        )
+        .await?;
+        crate::modules::codex_cli_daemon::after_provider_gateway_profile_write(base_dir, &account.id);
         return Ok(());
     }
 
@@ -759,6 +824,51 @@ async fn activate_provider_gateway_after_switch_if_needed(
     Ok(())
 }
 
+// The account list can retain A after the default instance was switched to B
+// from the provider manager. Importing A must not undo that explicit switch.
+pub(crate) fn imported_account_owns_default_profile(home: &Path, account: &CodexAccount) -> Result<bool, String> {
+    use crate::modules::{codex_instance, codex_local_access};
+    let settings = codex_instance::load_default_settings()?;
+    if !settings.follow_local_account {
+        if let Some(binding) = settings.bind_account_id.as_deref() {
+            let provider = codex_instance::parse_provider_gateway_bind_account_id(binding);
+            if provider.as_deref().unwrap_or(binding) != account.id {
+                return Ok(false);
+            }
+        }
+    }
+    // A gateway writes a synthetic runtime identity. Its profile-specific
+    // endpoint, not the OAuth account underlying that provider, owns the login.
+    if codex_local_access::profile_uses_provider_gateway_account(home, &account.id) {
+        return Ok(true);
+    }
+    let projection = read_managed_projection_account_id_from_dir(home);
+    if projection.as_deref().is_some_and(|id| id != account.id) {
+        return Ok(false);
+    }
+    let Some(auth) = read_configured_codex_auth_value(home)? else {
+        return Ok(false);
+    };
+    let auth: CodexAuthFile = serde_json::from_value(auth).map_err(|error| error.to_string())?;
+    if let Some(key) = extract_api_key_from_auth_file(&auth) {
+        return Ok(account.openai_api_key.as_deref() == Some(key.as_str()));
+    }
+    if let Some(token) = auth.personal_access_token.as_deref() {
+        return Ok(!token.is_empty() && token == account.tokens.access_token);
+    }
+    let owner = if account.is_api_key_auth() {
+        if projection.is_none() {
+            return Ok(false);
+        }
+        account.bound_oauth_account_id.as_deref().and_then(load_account)
+    } else {
+        None
+    };
+    Ok(load_local_oauth_snapshot_from_auth_file(auth).is_some_and(|snapshot| {
+        local_oauth_snapshot_matches_account(&snapshot, owner.as_ref().unwrap_or(account))
+    }))
+}
+
 /// 若导入结果包含当前激活账号，则重新切号落盘，避免库内 token 已更新但运行中仍用旧凭证。
 /// 成功时返回已重新激活的账号，便于调用方补跑 Hermes/OpenCode/OpenClaw 等切号副作用。
 /// 重新激活失败只记日志，不打断导入成功结果。
@@ -773,6 +883,26 @@ pub async fn reactivate_if_imported_matches_current(
         return None;
     }
 
+    // Only this optional follow-up uses the lease. A busy or unreadable
+    // profile must never make a completed account import fail.
+    let id = current_id.clone();
+    let check = tokio::task::spawn_blocking(move || {
+        let home = get_codex_home();
+        let lease = try_acquire_profile_mutation_lease(&home, "import-current")?;
+        if load_account_index().current_account_id.as_deref() != Some(id.as_str()) {
+            return Ok(None);
+        }
+        let Some(account) = load_account(&id) else { return Ok(None) };
+        imported_account_owns_default_profile(&home, &account).map(|owned| owned.then_some(lease))
+    }).await.map_err(|error| error.to_string()).and_then(|value| value);
+    let _lease = match check {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return None,
+        Err(error) => {
+            logger::log_warn(&format!("[Codex导入] 已保存账号，跳过默认实例凭据同步: {error}"));
+            return None;
+        }
+    };
     match switch_account_managed(&current_id).await {
         Ok(account) => {
             logger::log_info(&format!(
@@ -805,12 +935,7 @@ async fn prepare_account_switch_locked(
 ) -> Result<PreparedCodexAccountSwitch, String> {
     let account = load_account_after_index_repair(account_id)
         .ok_or_else(|| format!("账号不存在: {}", account_id))?;
-    if account.is_agent_identity_auth() {
-        return Err("Agent Identity 账号仅支持 API 服务，无法作为普通账号切换".to_string());
-    }
-    if account.is_web_session_auth() {
-        return Err("Web Session 账号仅支持查看额度，无法作为普通账号切换或启动".to_string());
-    }
+    crate::modules::codex_client_policy::validate_switch(&account)?;
     if account.is_api_key_auth() {
         if normalize_optional_ref(account.bound_oauth_account_id.as_deref()).is_none() {
             return Ok(PreparedCodexAccountSwitch::Account(account));
@@ -876,7 +1001,8 @@ async fn commit_account_switch_locked(
         PreparedCodexAccountSwitch::Account(account) => {
             let updated_account = switch_account_with_prepared(account_id, account)?;
             let codex_home = get_codex_home();
-            activate_provider_gateway_after_switch_if_needed(&codex_home, &updated_account).await?;
+            activate_provider_gateway_after_switch_if_needed(&codex_home, &updated_account, None).await?;
+            crate::modules::t3code_provider_bindings::schedule_codex_proxy_sync();
             Ok(updated_account)
         }
         PreparedCodexAccountSwitch::ApiKeyWithOauth {
@@ -891,15 +1017,19 @@ async fn commit_account_switch_locked(
                 oauth_account.id,
                 codex_home.display()
             ));
-            write_api_key_account_bundle_with_oauth_to_dir(&codex_home, &account, &oauth_account)?;
+            if acp_source(&account).is_none() {
+                write_api_key_account_bundle_with_oauth_to_dir(&codex_home, &account, &oauth_account)?;
+            }
             logger::log_info(&format!(
                 "[Codex切号] 已替换目录登录信息: target_dir={}, target_file={}",
                 codex_home.display(),
                 auth_path.display()
             ));
-            sync_default_codex_account_to_wsl(&account.id, |wsl_dir| {
-                write_api_key_account_bundle_with_oauth_to_dir(wsl_dir, &account, &oauth_account)
-            });
+            if acp_source(&account).is_none() {
+                sync_default_codex_account_to_wsl(&account.id, |wsl_dir| {
+                    write_api_key_account_bundle_with_oauth_to_dir(wsl_dir, &account, &oauth_account)
+                });
+            }
 
             let mut index = load_account_index();
             index.current_account_id = Some(account_id.to_string());
@@ -907,6 +1037,7 @@ async fn commit_account_switch_locked(
 
             let mut updated_account = account.clone();
             updated_account.update_last_used();
+    updated_account.last_switched_at = Some(updated_account.last_used);
             save_account(&updated_account)?;
 
             logger::log_info(&format!(
@@ -914,8 +1045,14 @@ async fn commit_account_switch_locked(
                 updated_account.email, oauth_account.email
             ));
 
-            activate_provider_gateway_after_switch_if_needed(&codex_home, &updated_account).await?;
+            activate_provider_gateway_after_switch_if_needed(
+                &codex_home,
+                &updated_account,
+                Some(&oauth_account),
+            )
+            .await?;
 
+            crate::modules::t3code_provider_bindings::schedule_codex_proxy_sync();
             Ok(updated_account)
         }
     }
@@ -1057,6 +1194,9 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let _switch_guard = CODEX_ACCOUNT_SWITCH_LOCK.lock().await;
+    if let Some(account) = load_account(account_id) {
+        reject_chatgpt_plan_client_injection(&account)?;
+    }
     sync_active_official_account_before_switch().await?;
 
     let switch_lock_account_id = load_account_after_index_repair(account_id)

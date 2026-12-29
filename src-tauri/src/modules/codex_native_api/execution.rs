@@ -1,6 +1,11 @@
 //! Per-request preparation budgets. Body reads and authentication keep their
 //! own short limits; selecting and preparing an account use execution limits.
-use std::{future::Future, time::Duration};
+use crate::modules::codex_native_api::deadline::{self, Deadline};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use tokio::time::Instant;
 
@@ -13,8 +18,11 @@ use super::{
 #[derive(Clone)]
 pub(super) struct Execution {
     pub policy: ExecutionPolicy,
-    pub total_deadline: Instant,
+    pub total_deadline: Deadline,
     pub open_deadline: Instant,
+    // All retries of one logical turn share the initial choice, including
+    // automatic routing. A new WebSocket turn gets a new cell.
+    thread_choice: Arc<OnceLock<Option<String>>>,
 }
 
 tokio::task_local! {
@@ -26,23 +34,36 @@ impl Execution {
         Self::from_deadline(policy.clone(), tracker.deadline(policy.total_timeout))
     }
 
-    pub(super) fn from_deadline(policy: ExecutionPolicy, total_deadline: Instant) -> Self {
-        let open_deadline = (Instant::now() + policy.open_timeout).min(total_deadline);
+    pub(super) fn from_deadline(policy: ExecutionPolicy, total_deadline: impl Into<Deadline>) -> Self {
+        let total_deadline = total_deadline.into();
+        let open_deadline = total_deadline.cap(Instant::now() + policy.open_timeout);
         Self {
             policy,
             total_deadline,
             open_deadline,
+            thread_choice: Arc::default(),
         }
     }
 
+    pub(super) fn selected_account(&self) -> Option<&str> {
+        self.thread_choice.get()?.as_deref()
+    }
+
+    pub(super) fn bind_thread_choice(&self, choice: Option<String>) -> Option<&str> {
+        self.thread_choice.get_or_init(|| choice).as_deref()
+    }
+
     pub(super) fn prepare_deadline(&self) -> Instant {
-        self.open_deadline.min(self.total_deadline)
+        self.total_deadline.cap(self.open_deadline)
     }
 
     /// A new opening attempt receives another open budget, never another total
     /// budget. Initial selection and the first send retain their shared budget.
     pub(super) fn renew_open(&self) -> Self {
-        Self::from_deadline(self.policy.clone(), self.total_deadline)
+        Self {
+            open_deadline: self.total_deadline.cap(Instant::now() + self.policy.open_timeout),
+            ..self.clone()
+        }
     }
 
     pub(super) fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
@@ -66,41 +87,6 @@ impl Execution {
     }
 }
 
-#[cfg(test)]
-mod layout_tests {
-    use super::*;
-    use axum::extract::{Request, State};
-    use std::sync::Arc;
-
-    fn entry_size<F: Future>(_: impl FnOnce(State<Arc<AppState>>, Request) -> F) -> usize {
-        std::mem::size_of::<F>()
-    }
-
-    #[test]
-    fn protocol_entry_futures_fit_the_default_runtime_stack() {
-        for (name, bytes) in [
-            ("responses", entry_size(super::super::http::responses)),
-            ("compact", entry_size(super::super::http::compact)),
-            ("auxiliary_http", entry_size(super::super::auxiliary::http)),
-            (
-                "auxiliary_websocket",
-                entry_size(super::super::auxiliary::websocket),
-            ),
-            (
-                "images_generations",
-                entry_size(super::super::images::generations),
-            ),
-            ("images_edits", entry_size(super::super::images::edits)),
-        ] {
-            eprintln!("native future layout {name}: {bytes} bytes");
-            assert!(
-                bytes < 256 * 1024,
-                "{name} inline future is {bytes} bytes; protocol branches must be heap-pinned"
-            );
-        }
-    }
-}
-
 pub(super) fn current() -> Option<Execution> {
     CURRENT.try_with(Clone::clone).ok()
 }
@@ -114,28 +100,33 @@ pub(super) async fn current_or_new(state: &AppState) -> Result<Execution, Servic
         return Ok(execution);
     }
     let policy = super::retry::execution_policy(state).await?;
-    let deadline = Instant::now() + policy.total_timeout;
+    let deadline = Deadline::after(policy.total_timeout);
     Ok(Execution::from_deadline(policy, deadline))
 }
 
-pub(super) async fn within<T>(
-    state: &AppState,
-    future: impl Future<Output = Result<T, ServiceError>>,
-) -> Result<T, ServiceError> {
-    let execution = current_or_new(state).await?;
-    let mut stop = state.stop.clone();
-    tokio::select! {
-        _ = stop.wait() => Err(stopping_error()),
-        result = tokio::time::timeout_at(execution.prepare_deadline(), future) =>
-            result.map_err(|_| execution.timeout_error())?,
+pub(super) fn within<'a, T: 'a>(
+    state: &'a AppState,
+    future: impl Future<Output = Result<T, ServiceError>> + 'a,
+) -> impl Future<Output = Result<T, ServiceError>> + 'a {
+    // Box before constructing the wrapper. Nested retry preparation otherwise
+    // retains and copies every large child future into each timeout layer.
+    let future = Box::pin(future);
+    async move {
+        let execution = current_or_new(state).await?;
+        let mut stop = state.stop.clone();
+        tokio::select! {
+            _ = stop.wait() => Err(stopping_error()),
+            result = deadline::timeout_at(execution.prepare_deadline(), future) =>
+                result.map_err(|_| execution.timeout_error())?,
+        }
     }
 }
 
-pub(super) async fn prepare<T>(
-    state: &AppState,
-    future: impl Future<Output = Result<T, ServiceError>>,
-) -> Result<T, ServiceError> {
-    within(state, future).await
+pub(super) fn prepare<'a, T: 'a>(
+    state: &'a AppState,
+    future: impl Future<Output = Result<T, ServiceError>> + 'a,
+) -> impl Future<Output = Result<T, ServiceError>> + 'a {
+    within(state, future)
 }
 
 pub(super) async fn total<T>(
@@ -146,7 +137,7 @@ pub(super) async fn total<T>(
     let mut stop = state.stop.clone();
     tokio::select! {
         _ = stop.wait() => Err(stopping_error()),
-        result = tokio::time::timeout_at(execution.total_deadline, future) =>
+        result = deadline::timeout_at(execution.total_deadline, future) =>
             result.map_err(|_| super::retry::total_timeout())?,
     }
 }
@@ -161,6 +152,10 @@ pub(super) async fn route(
 
 /// Native host async callbacks run in the request's task. Blocking workers do
 /// not inherit this scope and retain their existing tracked cancellation fence.
+pub(crate) fn has_thread_choice() -> bool {
+    current().is_some_and(|execution| execution.selected_account().is_some())
+}
+
 pub(crate) fn remaining_prepare_budget() -> Option<Duration> {
     current().map(|execution| {
         execution

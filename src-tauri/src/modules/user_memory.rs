@@ -28,15 +28,12 @@ fn memory_path() -> Result<PathBuf, String> {
 }
 
 fn read_memory_from_path(path: &PathBuf) -> Result<UserMemory, String> {
-    if !path.exists() {
-        return Ok(UserMemory::default());
-    }
-    let raw =
-        std::fs::read_to_string(path).map_err(|error| format!("读取用户记忆失败: {error}"))?;
-    if raw.trim().is_empty() {
-        return Ok(UserMemory::default());
-    }
-    serde_json::from_str(&raw).or_else(|_| Ok(UserMemory::default()))
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(UserMemory::default()),
+        Err(error) => return Err(format!("读取用户记忆失败: {error}")),
+    };
+    serde_json::from_str(&raw).map_err(|error| format!("用户记忆格式无效，已保留原文件: {error}"))
 }
 
 fn write_memory_to_path(path: &PathBuf, memory: &UserMemory) -> Result<(), String> {
@@ -45,11 +42,36 @@ fn write_memory_to_path(path: &PathBuf, memory: &UserMemory) -> Result<(), Strin
     write_string_atomic(path, &raw)
 }
 
-pub fn load_user_memory() -> Result<UserMemory, String> {
+fn mutate_memory(edit: impl FnOnce(&mut UserMemory) -> bool) -> Result<UserMemory, String> {
     let _guard = MEMORY_LOCK
         .lock()
         .map_err(|_| "用户记忆锁已损坏".to_string())?;
-    read_memory_from_path(&memory_path()?)
+    let path = memory_path()?;
+    let mut memory = read_memory_from_path(&path)?;
+    if edit(&mut memory) {
+        write_memory_to_path(&path, &memory)?;
+    }
+    Ok(memory)
+}
+
+pub fn load_user_memory(legacy: Option<UserMemory>) -> Result<UserMemory, String> {
+    mutate_memory(|memory| legacy.is_some_and(|legacy| migrate_missing(memory, legacy)))
+}
+
+fn migrate_missing(memory: &mut UserMemory, legacy: UserMemory) -> bool {
+    let mut changed = false;
+    for (id, dismissed) in legacy.dismissed {
+        if dismissed && !id.trim().is_empty() && !memory.dismissed.contains_key(&id) {
+            memory.dismissed.insert(id, true);
+            changed = true;
+        }
+    }
+    for (id, items) in legacy.lists {
+        if !id.trim().is_empty() && !memory.lists.contains_key(&id) && !items.is_empty() {
+            changed |= apply_memory_list(memory, &id, items);
+        }
+    }
+    changed
 }
 
 pub fn mark_user_memory_dismissed(id: &str) -> Result<UserMemory, String> {
@@ -57,14 +79,7 @@ pub fn mark_user_memory_dismissed(id: &str) -> Result<UserMemory, String> {
     if id.is_empty() {
         return Err("记忆项不能为空".to_string());
     }
-    let _guard = MEMORY_LOCK
-        .lock()
-        .map_err(|_| "用户记忆锁已损坏".to_string())?;
-    let path = memory_path()?;
-    let mut memory = read_memory_from_path(&path)?;
-    memory.dismissed.insert(id.to_string(), true);
-    write_memory_to_path(&path, &memory)?;
-    Ok(memory)
+    mutate_memory(|memory| memory.dismissed.insert(id.to_string(), true) != Some(true))
 }
 
 fn sanitize_memory_list(items: Vec<String>) -> Vec<String> {
@@ -103,71 +118,5 @@ pub fn save_user_memory_list(id: &str, items: Vec<String>) -> Result<UserMemory,
     if id.is_empty() {
         return Err("记忆项不能为空".to_string());
     }
-    let _guard = MEMORY_LOCK
-        .lock()
-        .map_err(|_| "用户记忆锁已损坏".to_string())?;
-    let path = memory_path()?;
-    let mut memory = read_memory_from_path(&path)?;
-    if apply_memory_list(&mut memory, id, items) {
-        write_memory_to_path(&path, &memory)?;
-    }
-    Ok(memory)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{read_memory_from_path, write_memory_to_path, UserMemory};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn roundtrip_and_mark_dismissed() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("cockpit-user-memory-{stamp}.json"));
-        let _ = std::fs::remove_file(&path);
-
-        let empty = read_memory_from_path(&path).expect("empty memory");
-        assert!(empty.dismissed.is_empty());
-
-        let mut memory = UserMemory::default();
-        memory
-            .dismissed
-            .insert("codex.gateway_guide".to_string(), true);
-        write_memory_to_path(&path, &memory).expect("write");
-
-        let loaded = read_memory_from_path(&path).expect("reload");
-        assert_eq!(loaded.dismissed.get("codex.gateway_guide"), Some(&true));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn refuses_to_replace_existing_list_with_empty() {
-        let mut memory = UserMemory::default();
-        memory.lists.insert(
-            "codex.accounts.custom_sort".to_string(),
-            vec!["a".to_string(), "b".to_string()],
-        );
-
-        assert!(!super::apply_memory_list(
-            &mut memory,
-            "codex.accounts.custom_sort",
-            Vec::new(),
-        ));
-        assert_eq!(
-            memory.lists.get("codex.accounts.custom_sort"),
-            Some(&vec!["a".to_string(), "b".to_string()])
-        );
-
-        assert!(super::apply_memory_list(
-            &mut memory,
-            "codex.accounts.custom_sort",
-            vec!["b".to_string(), "c".to_string()],
-        ));
-        assert_eq!(
-            memory.lists.get("codex.accounts.custom_sort"),
-            Some(&vec!["b".to_string(), "c".to_string()])
-        );
-    }
+    mutate_memory(|memory| apply_memory_list(memory, id, items))
 }

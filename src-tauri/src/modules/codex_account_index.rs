@@ -1,5 +1,8 @@
 // Codex 账号模块：Account index, summaries, persistence and quota policy listing。
 // 通过 include! 保持原 modules::codex_account 作用域，完整保留私有调用关系。
+use crate::modules::antigravity_account_index_store::IndexRead as CodexIndexRead;
+use crate::modules::codex_account_index_store::CodexIndexStore;
+
 /// 从 id_token 提取用户信息
 pub fn extract_user_info(
     id_token: &str,
@@ -78,31 +81,60 @@ fn account_summary_matches_account(summary: &CodexAccountSummary, account: &Code
 fn sync_loaded_accounts_to_index_cache(
     index: &mut CodexAccountIndex,
     accounts: &[CodexAccount],
-) -> bool {
+    save: impl FnOnce(&CodexAccountIndex) -> Result<(), String>,
+) {
     let mut changed = false;
     if index.detail_schema_version < CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION {
         index.detail_schema_version = CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION;
         changed = true;
     }
 
+    let mut positions: HashMap<_, _> = index.accounts.iter().enumerate()
+        .map(|(position, summary)| (summary.id.clone(), position))
+        .collect();
     for account in accounts {
-        let next_summary = account_summary_from_account(account);
-        if let Some(summary) = index
-            .accounts
-            .iter_mut()
-            .find(|summary| summary.id == account.id)
-        {
+        if let Some(&position) = positions.get(&account.id) {
+            let summary = &mut index.accounts[position];
             if !account_summary_matches_account(summary, account) {
-                *summary = next_summary;
+                *summary = account_summary_from_account(account);
                 changed = true;
             }
         } else {
-            index.accounts.push(next_summary);
+            positions.insert(account.id.clone(), index.accounts.len());
+            index.accounts.push(account_summary_from_account(account));
             changed = true;
         }
     }
 
-    changed
+    if changed {
+        if let Err(error) = save(index) {
+            logger::log_warn(&format!("[Codex Account] 同步账号详情摘要到索引缓存失败: {error}"));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_account_read_cache_contention_does_not_hide_accounts() {
+    let mut index = CodexAccountIndex::new();
+    let account = CodexAccount::new("a".into(), "a@example.invalid".into(), CodexTokens {
+        id_token: String::new(), access_token: String::new(), refresh_token: None,
+    });
+    let mut summary = account_summary_from_account(&account);
+    summary.last_used -= 1;
+    index.accounts.push(summary);
+    let mut missing = account_summary_from_account(&account);
+    missing.id = "b".into();
+    index.accounts.push(missing);
+    let mut attempted = false;
+    sync_loaded_accounts_to_index_cache(&mut index, std::slice::from_ref(&account), |updated| {
+        attempted = true;
+        assert_eq!(updated.accounts[0].last_used, account.last_used);
+        assert_eq!(updated.accounts[1].id, "b");
+        Err("index revision changed".into())
+    });
+    assert!(attempted);
+    sync_loaded_accounts_to_index_cache(&mut index, &[account], |_| panic!("unchanged index"));
 }
 
 fn apply_index_summary_to_account_detail(
@@ -143,42 +175,11 @@ fn apply_index_summary_to_account_detail(
 }
 
 fn collect_account_detail_file_ids() -> Result<HashSet<String>, String> {
-    let accounts_dir = get_accounts_dir();
-    if !accounts_dir.exists() {
-        return Ok(HashSet::new());
-    }
-
-    let entries = fs::read_dir(&accounts_dir).map_err(|error| {
-        format!(
-            "读取 Codex 账号详情目录失败: path={}, error={}",
-            accounts_dir.display(),
-            error
-        )
-    })?;
-
-    let mut ids = HashSet::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("遍历 Codex 账号详情目录失败: {}", error))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_json = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("json"))
-            .unwrap_or(false);
-        if !is_json {
-            continue;
-        }
-        if let Some(stem) = path.file_stem().and_then(|name| name.to_str()) {
-            if !account_is_tombstoned(stem) {
-                ids.insert(stem.to_string());
-            }
-        }
-    }
-
-    Ok(ids)
+    let ids = crate::modules::codex_account_index_store::repair_ids(&get_accounts_dir())?;
+    Ok(ids
+        .into_iter()
+        .filter(|id| !account_is_tombstoned(id))
+        .collect())
 }
 
 fn build_account_index_from_summaries(
@@ -204,202 +205,109 @@ fn build_account_index_from_summaries(
     index
 }
 
-fn empty_reconciled_account_index() -> CodexAccountIndex {
-    let mut index = CodexAccountIndex::new();
-    index.detail_schema_version = CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION;
-    index
+fn codex_index_store() -> Result<CodexIndexStore, String> {
+    let data_dir = account::get_data_dir()?;
+    crate::modules::codex_account_index_store::open(data_dir)
 }
 
-fn should_reconcile_account_index_with_details(
-    index: &CodexAccountIndex,
-    detail_ids: &HashSet<String>,
-) -> bool {
-    if index.detail_schema_version < CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION {
-        return true;
-    }
-
-    if index.accounts.len() != detail_ids.len() {
-        return true;
-    }
-
-    let index_ids: HashSet<String> = index
-        .accounts
-        .iter()
-        .map(|account| account.id.clone())
-        .collect();
-    if &index_ids != detail_ids {
-        return true;
-    }
-
-    if let Some(current_id) = index.current_account_id.as_deref() {
-        return !detail_ids.contains(current_id);
-    }
-
-    false
-}
-
-fn reconcile_account_index_with_details_if_needed(
-    index: CodexAccountIndex,
-    reason: &str,
-) -> CodexAccountIndex {
-    let detail_ids = match collect_account_detail_file_ids() {
-        Ok(ids) => ids,
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Codex Account][Repair] 检查账号详情目录失败，保留当前索引: reason={}, error={}",
-                reason, error
-            ));
-            return index;
-        }
-    };
-
-    if detail_ids.is_empty() {
-        if !index.accounts.is_empty()
-            || index.detail_schema_version < CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION
-            || index.current_account_id.is_some()
-        {
-            logger::log_warn(&format!(
-                "[Codex Account][Repair] 账号详情目录为空，已清空索引缓存: reason={}, indexed_accounts={}",
-                reason,
-                index.accounts.len()
-            ));
-            let empty = empty_reconciled_account_index();
-            if let Err(error) = save_account_index(&empty) {
-                logger::log_warn(&format!(
-                    "[Codex Account][Repair] 清空 Codex 索引缓存失败: reason={}, error={}",
-                    reason, error
-                ));
+pub(crate) fn schedule_codex_index_migration() -> Result<(), String> {
+    let store = codex_index_store()?;
+    let mut discovery = None;
+    crate::modules::background_maintenance::schedule(store.migration_key(), move || {
+        if discovery.is_none() {
+            if !store.migrate_batch()? {
+                return Ok(false);
             }
-            return empty;
+            if store.active_revision()?.is_none() {
+                return Ok(true);
+            }
+            discovery = Some(discovery::Scan::new()?);
         }
-        return index;
+        discovery.as_mut().unwrap().advance(&store)
+    });
+    Ok(())
+}
+
+pub(crate) fn read_saved_account_index() -> Result<Option<CodexAccountIndex>, String> {
+    match codex_index_store()?.load()? {
+        CodexIndexRead::Active(index) | CodexIndexRead::Legacy(index) => Ok(Some(index)),
+        CodexIndexRead::Missing => Ok(None),
+        CodexIndexRead::InvalidLegacy(error) => Err(error),
     }
+}
 
-    if !should_reconcile_account_index_with_details(&index, &detail_ids) {
-        return index;
-    }
+pub(super) fn matching_saved_account_summaries(
+    matcher: crate::modules::antigravity_account_index_store::AccountSummaryMatch<'_>,
+    schedule_email_index: impl FnOnce(PathBuf),
+) -> Result<Vec<crate::modules::antigravity_account_index_store::StoredSummary>, String> {
+    codex_index_store()?.matching_summaries(matcher, schedule_email_index)
+}
 
-    logger::log_warn(&format!(
-        "[Codex Account][Repair] 检测到索引缓存与详情文件不一致，准备按详情重建: reason={}, indexed_accounts={}, detail_files={}, detail_schema_version={}",
-        reason,
-        index.accounts.len(),
-        detail_ids.len(),
-        index.detail_schema_version
-    ));
-
-    repair_account_index_from_details_with_previous(reason, Some(&index)).unwrap_or(index)
+pub(super) fn read_account_from_saved_summary(
+    summary: crate::modules::antigravity_account_index_store::StoredSummary,
+) -> Option<CodexAccount> {
+    load_indexed_account_detail(&CodexAccountSummary {
+        id: summary.id,
+        email: summary.email,
+        created_at: summary.created_at,
+        last_used: summary.last_used,
+        plan_type: summary.plan_type,
+        subscription_active_until: summary.subscription_active_until,
+    })
 }
 
 /// 读取账号索引
 pub fn load_account_index() -> CodexAccountIndex {
-    let path = get_accounts_storage_path();
-    if !path.exists() {
-        return repair_account_index_from_details("索引文件不存在")
-            .unwrap_or_else(CodexAccountIndex::new);
-    }
-
-    match fs::read_to_string(&path) {
-        Ok(content) if content.trim().is_empty() => {
-            repair_account_index_from_details("索引文件为空").unwrap_or_else(CodexAccountIndex::new)
+    match load_account_index_inner(false) {
+        Ok(index) => index,
+        Err(error) => {
+            logger::log_warn(&format!("[Codex Account] 读取账号索引失败: {error}"));
+            CodexAccountIndex::new()
         }
-        Ok(content) => match serde_json::from_str::<CodexAccountIndex>(&content) {
-            Ok(index) if index.detail_schema_version < CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION => {
-                reconcile_account_index_with_details_if_needed(index, "初始化账号详情数据")
-            }
-            Ok(index) => index,
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[Codex Account] 账号索引解析失败，尝试按详情文件自动修复: path={}, error={}",
-                    path.display(),
-                    err
-                ));
-                repair_account_index_from_details("索引文件损坏")
-                    .unwrap_or_else(CodexAccountIndex::new)
-            }
-        },
-        Err(_) => CodexAccountIndex::new(),
     }
 }
 
+pub(crate) fn list_indexed_account_ids() -> Result<HashSet<String>, String> {
+    Ok(load_account_index_checked()?
+        .accounts
+        .into_iter()
+        .map(|account| account.id)
+        .collect())
+}
+
 fn load_account_index_checked() -> Result<CodexAccountIndex, String> {
-    let path = get_accounts_storage_path();
-    if !path.exists() {
-        logger::log_warn(&format!(
-            "[Codex Account][Repair] 检测到账号索引文件不存在，准备尝试自动修复: path={}",
-            path.display()
-        ));
-        if let Some(index) = repair_account_index_from_details("索引文件不存在") {
-            logger::log_info(&format!(
-                "[Codex Account][Repair] 索引文件不存在，已自动修复完成: recovered_accounts={}",
-                index.accounts.len()
-            ));
-            return Ok(index);
-        }
-        logger::log_warn(
-            "[Codex Account][Repair] 索引文件不存在，但未找到可恢复详情文件，返回空索引",
-        );
-        return Ok(CodexAccountIndex::new());
-    }
+    load_account_index_inner(true)
+}
 
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) => {
-            logger::log_warn(&format!(
-                "[Codex Account][Repair] 读取账号索引失败，准备尝试自动修复: path={}, error={}",
-                path.display(),
-                err
-            ));
-            if let Some(index) = repair_account_index_from_details("索引文件读取失败") {
-                logger::log_info(&format!(
-                    "[Codex Account][Repair] 索引读取失败，已自动修复完成: recovered_accounts={}",
-                    index.accounts.len()
-                ));
-                return Ok(index);
+fn load_account_index_inner(checked: bool) -> Result<CodexAccountIndex, String> {
+    let store = codex_index_store()?;
+    match store.load()? {
+        CodexIndexRead::Active(index) => Ok(index),
+        CodexIndexRead::Legacy(index) => {
+            // Absence is not a deletion. An empty historical index may still have
+            // recoverable details, but never shrink a nonempty index from a scan.
+            if checked && index.accounts.is_empty() {
+                Ok(repair_account_index_from_details_with_previous("空索引恢复", Some(&index)).unwrap_or(index))
+            } else {
+                Ok(index)
             }
-            return Err(format!("读取账号索引失败: {}", err));
         }
-    };
-
-    if content.trim().is_empty() {
-        logger::log_warn(&format!(
-            "[Codex Account][Repair] 检测到账号索引文件为空，准备尝试自动修复: path={}",
-            path.display()
-        ));
-        if let Some(index) = repair_account_index_from_details("索引文件为空") {
-            logger::log_info(&format!(
-                "[Codex Account][Repair] 空索引文件已自动修复完成: recovered_accounts={}",
-                index.accounts.len()
-            ));
-            return Ok(index);
-        }
-        logger::log_warn(
-            "[Codex Account][Repair] 索引文件为空，但未找到可恢复详情文件，返回空索引",
-        );
-        return Ok(CodexAccountIndex::new());
-    }
-
-    match serde_json::from_str::<CodexAccountIndex>(&content) {
-        Ok(index) => Ok(reconcile_account_index_with_details_if_needed(
-            index,
-            "读取账号索引",
-        )),
-        Err(err) => {
-            logger::log_warn(&format!(
-                "[Codex Account][Repair] 账号索引解析失败，准备尝试自动修复: path={}, error={}",
-                path.display(),
-                err
-            ));
-            if let Some(index) = repair_account_index_from_details("索引文件损坏") {
-                logger::log_info(&format!(
-                    "[Codex Account][Repair] 损坏索引文件已自动修复完成: recovered_accounts={}",
-                    index.accounts.len()
-                ));
+        CodexIndexRead::Missing => Ok(
+            repair_account_index_from_details_with_previous("旧索引文件不存在", None)
+                .or_else(|| read_saved_account_index().ok().flatten())
+                .unwrap_or_default(),
+        ),
+        CodexIndexRead::InvalidLegacy(error) => {
+            if let Some(index) =
+                repair_account_index_from_details_with_previous("旧索引文件损坏", None)
+                    .or_else(|| read_saved_account_index().ok().flatten())
+            {
                 return Ok(index);
             }
             Err(crate::error::file_corrupted_error(
                 "codex_accounts.json",
-                &path.to_string_lossy(),
-                &err.to_string(),
+                &store.legacy_path().to_string_lossy(),
+                &error,
             ))
         }
     }
@@ -407,21 +315,15 @@ fn load_account_index_checked() -> Result<CodexAccountIndex, String> {
 
 /// 保存账号索引
 pub fn save_account_index(index: &CodexAccountIndex) -> Result<(), String> {
-    let path = get_accounts_storage_path();
     let mut index = index.clone();
-    if index.detail_schema_version < CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION {
-        index.detail_schema_version = CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION;
-    }
-    let content = serde_json::to_string_pretty(&index).map_err(|e| format!("序列化失败: {}", e))?;
-    write_string_atomic(&path, &content).map_err(|e| format!("写入账号索引失败: {}", e))?;
-    Ok(())
+    index.detail_schema_version = index
+        .detail_schema_version
+        .max(CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION);
+    codex_index_store()?.replace(&index)
 }
 
 fn repair_account_index_from_details(reason: &str) -> Option<CodexAccountIndex> {
-    let index_path = get_accounts_storage_path();
-    let previous_index = fs::read_to_string(&index_path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<CodexAccountIndex>(&content).ok());
+    let previous_index = read_saved_account_index().ok().flatten();
     repair_account_index_from_details_with_previous(reason, previous_index.as_ref())
 }
 
@@ -443,7 +345,7 @@ fn repair_account_index_from_details_with_previous(
         })
         .unwrap_or_default();
     logger::log_warn(&format!(
-        "[Codex Account][Repair] 检测到索引异常，开始按详情文件重建: reason={}, index_path={}, accounts_dir={}",
+        "[Codex Account][Repair] event=rebuild_started, reason={}, index_path={}, accounts_dir={}",
         reason,
         index_path.display(),
         accounts_dir.display()
@@ -453,7 +355,7 @@ fn repair_account_index_from_details_with_previous(
         Ok(ids) => ids,
         Err(err) => {
             logger::log_warn(&format!(
-                "[Codex Account][Repair] 扫描账号详情文件失败，无法自动修复: reason={}, accounts_dir={}, error={}",
+                "[Codex Account][Repair] event=scan_failed, reason={}, accounts_dir={}, error={}",
                 reason,
                 accounts_dir.display(),
                 err
@@ -464,7 +366,7 @@ fn repair_account_index_from_details_with_previous(
 
     if detail_ids.is_empty() {
         logger::log_warn(&format!(
-            "[Codex Account][Repair] 账号详情目录中未发现可恢复账号，放弃自动修复: reason={}, accounts_dir={}",
+            "[Codex Account][Repair] event=no_recoverable_accounts, reason={}, accounts_dir={}",
             reason,
             accounts_dir.display()
         ));
@@ -478,14 +380,14 @@ fn repair_account_index_from_details_with_previous(
     for account_id in account_ids {
         match load_account_with_summary(&account_id, summary_by_id.get(&account_id)) {
             Ok(Some(account)) => summaries.push(account_summary_from_account(&account)),
-            Ok(None) => failed.push(format!("{}: 详情文件不存在", account_id)),
+            Ok(None) => failed.push(format!("{}: detail_file_missing", account_id)),
             Err(error) => failed.push(format!("{}: {}", account_id, error)),
         }
     }
 
     if !failed.is_empty() {
         logger::log_warn(&format!(
-            "[Codex Account][Repair] 部分详情文件无法恢复，已跳过: reason={}, failed={}",
+            "[Codex Account][Repair] event=unreadable_details_skipped, reason={}, failed={}",
             reason,
             failed.join("; ")
         ));
@@ -493,7 +395,7 @@ fn repair_account_index_from_details_with_previous(
 
     if summaries.is_empty() {
         logger::log_warn(&format!(
-            "[Codex Account][Repair] 账号详情目录中未发现可恢复账号，放弃自动修复: reason={}, accounts_dir={}",
+            "[Codex Account][Repair] event=no_recoverable_accounts, reason={}, accounts_dir={}",
             reason,
             accounts_dir.display()
         ));
@@ -501,48 +403,42 @@ fn repair_account_index_from_details_with_previous(
     }
 
     logger::log_info(&format!(
-        "[Codex Account][Repair] 已扫描到 {} 个账号详情，准备重建索引",
+        "[Codex Account][Repair] event=rebuild_pending, detail_files={}",
         summaries.len()
     ));
 
-    let index = build_account_index_from_summaries(summaries, previous_current_account_id);
+    // Explicit repairs can discover new rows. They may not discard temporarily
+    // unreadable rows, or mark their previous current account as unbound.
+    let loaded: HashSet<_> = summaries.iter().map(|s| s.id.clone()).collect();
+    summaries.extend(summary_by_id.into_iter().filter_map(|(id, row)| {
+        (!loaded.contains(&id) && !account_is_tombstoned(&id)).then_some(row)
+    }));
+    let mut index = build_account_index_from_summaries(summaries, previous_current_account_id);
+    index.storage_revision = previous_index.and_then(|index| index.storage_revision);
 
     logger::log_info(&format!(
-        "[Codex Account][Repair] 索引重建完成，准备写回本地文件: recovered_accounts={}, current_account_id={}",
+        "[Codex Account][Repair] event=saving_index, recovered_accounts={}, current_account_id={}",
         index.accounts.len(),
         index.current_account_id.as_deref().unwrap_or("-")
     ));
 
-    let backup_path = crate::modules::account_index_repair::backup_existing_index(&index_path)
-        .unwrap_or_else(|err| {
-            logger::log_warn(&format!(
-                "[Codex Account] 自动修复前备份索引失败，继续尝试重建: path={}, error={}",
-                index_path.display(),
-                err
-            ));
-            None
-        });
-
     if let Err(err) = save_account_index(&index) {
         logger::log_warn(&format!(
-            "[Codex Account] 自动修复索引保存失败，将以内存结果继续运行: reason={}, recovered_accounts={}, error={}",
+            "[Codex Account] 自动修复索引保存失败: reason={}, recovered_accounts={}, error={}",
             reason,
             index.accounts.len(),
             err
         ));
+        return None;
     }
 
     logger::log_info(&format!(
-        "[Codex Account][Repair] 已根据详情文件自动重建账号索引: reason={}, recovered_accounts={}, backup_path={}",
+        "[Codex Account][Repair] event=rebuild_complete, reason={}, recovered_accounts={}",
         reason,
         index.accounts.len(),
-        backup_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "-".to_string())
     ));
 
-    Some(index)
+    read_saved_account_index().ok().flatten()
 }
 
 fn read_json_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
@@ -570,7 +466,6 @@ fn read_codex_client_policy_bool(value: &serde_json::Value, key: &str) -> Option
             .and_then(|extra| read_json_bool(extra, &[key]))
     })
 }
-
 
 fn read_json_i64(value: &serde_json::Value, keys: &[&str]) -> Option<i64> {
     keys.iter().find_map(|key| {
@@ -764,6 +659,9 @@ fn apply_api_key_import_metadata(account: &mut CodexAccount, value: &serde_json:
         account.api_supports_websockets = supports_websockets;
         let _ = normalize_api_key_websocket_capability(account);
     }
+    if let Some(mode) = read_json_string(value, &["api_responses_tools", "apiResponsesTools"]) {
+        account.api_responses_tools = normalize_responses_tools(Some(mode));
+    }
     if let Some(windows_value) = value
         .get("api_model_context_windows")
         .or_else(|| value.get("apiModelContextWindows"))
@@ -860,7 +758,31 @@ fn parse_codex_account_compat(
 
 /// 读取单个账号详情
 pub fn load_account(account_id: &str) -> Option<CodexAccount> {
-    load_account_with_summary(account_id, None).ok().flatten()
+    load_account_checked(account_id).ok().flatten()
+}
+
+pub(crate) fn load_account_checked(account_id: &str) -> Result<Option<CodexAccount>, String> {
+    load_account_with_summary(account_id, None)
+}
+
+pub(crate) fn load_accounts_for_routing(
+    account_ids: &[String],
+) -> impl Iterator<Item = CodexAccount> + '_ {
+    let data_dir = resolve_codex_account_data_dir();
+    let accounts_dir = codex_accounts_dir_in(&data_dir);
+    let tombstones_dir = data_dir.join(CODEX_ACCOUNT_TOMBSTONES_DIR);
+    let mut decoder = crate::modules::secure_account_storage::AccountFileBatchDecoder::default();
+    account_ids.iter().filter_map(move |id| {
+        let filename = format!("{id}.json");
+        let mut account = routing_cache::read(
+            &accounts_dir.join(&filename), &tombstones_dir.join(&filename),
+            || load_account_from_dirs(id, None, &accounts_dir, &tombstones_dir, |path, content| {
+                decoder.deserialize(path, content)
+            }).ok().flatten(),
+        )?;
+        hide_stale_workbuddy_model_catalog(&mut account);
+        Some(account)
+    })
 }
 
 /// 绑定 OAuth 的 API Key：不走本地网关生图兼容（保持绑定显示/客户端能力）。
@@ -879,7 +801,7 @@ fn load_account_after_index_repair(account_id: &str) -> Option<CodexAccount> {
     }
 
     logger::log_warn(&format!(
-        "[Codex Account][Repair] 切号目标账号详情缺失，尝试按详情文件重建索引后重试: account_id={}",
+        "[Codex Account][Repair] event=switch_target_missing_rebuilding, account_id={}",
         account_id
     ));
     let repaired = repair_account_index_from_details("切号目标账号不存在")?;
@@ -889,7 +811,7 @@ fn load_account_after_index_repair(account_id: &str) -> Option<CodexAccount> {
         .any(|summary| summary.id == account_id)
     {
         logger::log_warn(&format!(
-            "[Codex Account][Repair] 重建索引后仍未找到切号目标账号: account_id={}",
+            "[Codex Account][Repair] event=switch_target_missing_after_rebuild, account_id={}",
             account_id
         ));
         return None;
@@ -902,23 +824,56 @@ fn load_account_with_summary(
     account_id: &str,
     summary: Option<&CodexAccountSummary>,
 ) -> Result<Option<CodexAccount>, String> {
-    if account_is_tombstoned(account_id) {
-        return Ok(None);
+    let mut account = load_account_with_unprojected_catalog(account_id, summary)?;
+    if let Some(account) = &mut account {
+        hide_stale_workbuddy_model_catalog(account);
     }
-    let path = get_accounts_dir().join(format!("{}.json", account_id));
-    if !path.exists() {
-        return Ok(None);
-    }
+    Ok(account)
+}
 
-    let content = fs::read_to_string(&path)
-        .map_err(|error| format!("读取账号详情失败 ({}): {}", path.display(), error))?;
+fn load_account_with_unprojected_catalog(
+    account_id: &str,
+    summary: Option<&CodexAccountSummary>,
+) -> Result<Option<CodexAccount>, String> {
+    let data_dir = resolve_codex_account_data_dir();
+    load_account_from_dirs(
+        account_id,
+        summary,
+        &codex_accounts_dir_in(&data_dir),
+        &data_dir.join(CODEX_ACCOUNT_TOMBSTONES_DIR),
+        crate::modules::secure_account_storage::deserialize_account_file,
+    )
+}
+
+fn load_account_from_dirs(
+    account_id: &str,
+    summary: Option<&CodexAccountSummary>,
+    accounts_dir: &Path,
+    tombstones_dir: &Path,
+    decode: impl FnOnce(&Path, &str) -> Result<(CodexAccount, bool), String>,
+) -> Result<Option<CodexAccount>, String> {
+    let filename = format!("{account_id}.json");
+    if read_account_tombstone_file(&tombstones_dir.join(&filename))
+        .is_some_and(|tombstone| tombstone.deleted)
+    {
+        return Ok(None);
+    }
+    let path = accounts_dir.join(&filename);
+    let mut legacy = false;
+    let content = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some(value) = crate::modules::codex_account_index_store::read_legacy(&path)? else {
+                return Ok(None);
+            };
+            legacy = true;
+            value.to_string()
+        }
+        Err(error) => return Err(format!("读取账号详情失败 ({}): {}", path.display(), error)),
+    };
 
     // AES-GCM envelope first (#1104), then plaintext + compat paths.
-    if let Ok((mut account, needs_rotation)) =
-        crate::modules::secure_account_storage::deserialize_account_file::<CodexAccount>(
-            &path, &content,
-        )
-    {
+    if let Ok((mut account, needs_rotation)) = decode(&path, &content) {
         let migrated_index_summary = summary
             .map(|summary| apply_index_summary_to_account_detail(&mut account, summary))
             .unwrap_or(false);
@@ -927,16 +882,21 @@ fn load_account_with_summary(
         let migrated_apikey_fun = migrate_apikey_fun_account(&mut account);
         let migrated_deepseek = enforce_deepseek_responses_account(&mut account);
         let migrated_grok_catalog = upgrade_grok_default_model_catalog(&mut account);
+        let migrated_opencode_go = upgrade_opencode_go_model_catalog(&mut account);
         let migrated_websocket = normalize_api_key_websocket_capability(&mut account);
         let cleared_retired_app_server_preflight =
             clear_retired_app_server_preflight_reauth(&mut account);
-        if !validate_loaded_account_tombstone(&account)? {
+        if !validate_loaded_account_tombstone(&account, tombstones_dir)? {
             return Ok(None);
+        }
+        if legacy {
+            return Ok(Some(account));
         }
         if needs_rotation
             || migrated_apikey_fun
             || migrated_deepseek
             || migrated_grok_catalog
+            || migrated_opencode_go
             || migrated_websocket
             || cleared_retired_app_server_preflight
             || cleared_bound_oauth_gateway
@@ -966,12 +926,16 @@ fn load_account_with_summary(
     let _ = migrate_apikey_fun_account(&mut account);
     let _ = enforce_deepseek_responses_account(&mut account);
     let _ = upgrade_grok_default_model_catalog(&mut account);
+    let _ = upgrade_opencode_go_model_catalog(&mut account);
     let _ = clear_bound_oauth_local_gateway_flag(&mut account);
     let _ = clear_retired_app_server_preflight_reauth(&mut account);
-    if !validate_loaded_account_tombstone(&account)? {
+    if !validate_loaded_account_tombstone(&account, tombstones_dir)? {
         return Ok(None);
     }
 
+    if legacy {
+        return Ok(Some(account));
+    }
     let account_for_rewrite = account.clone();
     crate::modules::deferred_account_rewrite::schedule_account_rewrite_if_unchanged(
         "codex",
@@ -1009,9 +973,34 @@ pub(crate) fn save_account_preserving_egress_proxy(
     let current = load_account_with_summary(&account.id, None)?
         .ok_or_else(|| format!("账号已删除或无法读取，拒绝后台写回: account_id={}", account.id))?;
     let mut merged = account.clone();
+    // Token snapshots may carry an older entitlement. A completed subscription
+    // query remains authoritative for the same workspace, including during a
+    // concurrent quota or official credential write.
+    let confirmed_free = crate::modules::codex_quota::has_confirmed_free_subscription(&current);
+    if current.subscription_query_last_success_at.is_some()
+        && (current.subscription_active_until.is_some() || confirmed_free)
+        && subscription_workspace_unchanged(&current, &merged)
+    {
+        if confirmed_free
+            && merged.subscription_query_last_success_at < current.subscription_query_last_success_at
+        {
+            merged.plan_type = current.plan_type.clone();
+        }
+        merged.subscription_active_until = current.subscription_active_until.clone();
+        merged.subscription_query_last_attempt_at = current.subscription_query_last_attempt_at;
+        merged.subscription_query_last_success_at = current.subscription_query_last_success_at;
+        merged.subscription_query_next_retry_at = current.subscription_query_next_retry_at;
+        merged.subscription_query_last_error = current.subscription_query_last_error.clone();
+    }
+    if !merged.is_api_key_auth() && !current.is_api_key_auth() {
+        merged.api_model_mappings = current.api_model_mappings;
+        merged.api_model_context_windows = current.api_model_context_windows;
+    }
     merged.egress_proxy_url = current.egress_proxy_url;
     merged.egress_proxy_disabled = current.egress_proxy_disabled;
+    merged.egress_proxy_client_defaults = current.egress_proxy_client_defaults;
     save_account_with_tombstone_guard(&merged)?;
+    sync_token_subscription_index(current.subscription_active_until.as_deref(), &merged);
     Ok(merged)
 }
 
@@ -1047,10 +1036,13 @@ fn save_account_with_tombstone_guard(account: &CodexAccount) -> Result<(), Strin
 }
 
 fn save_account_unchecked(account: &CodexAccount) -> Result<(), String> {
+    if account.official_registration_id.is_some() {
+        return Err("API_SERVICE_RUNTIME_ACCOUNT_READ_ONLY".into());
+    }
     let path = get_accounts_dir().join(format!("{}.json", &account.id));
-    let content = crate::modules::secure_account_storage::serialize_account_file("codex",
+    crate::modules::secure_account_storage::write_account_preserving_switch_time(&path, "codex",
         &crate::modules::codex_account_proxy::storage_value(account)?)?;
-    write_string_atomic(&path, &content).map_err(|e| format!("写入账号详情失败: {}", e))?;
+    routing_cache::invalidate(&path);
     Ok(())
 }
 
@@ -1058,6 +1050,10 @@ fn save_account_from_user_action(account: &mut CodexAccount) -> Result<(), Strin
     let _guard = CODEX_ACCOUNT_MUTATION_LOCK
         .lock()
         .map_err(|_| "Codex 账号写入锁已损坏".to_string())?;
+    save_account_from_user_action_unlocked(account)
+}
+
+fn save_account_from_user_action_unlocked(account: &mut CodexAccount) -> Result<(), String> {
     let tombstone = read_account_tombstone(&account.id);
     if let Some(tombstone) = tombstone.as_ref() {
         account.token_generation = account
@@ -1091,6 +1087,7 @@ fn delete_account_file_unlocked(account_id: &str) -> Result<(), String> {
         crate::modules::atomic_write::remove_file_locked(&path)
             .map_err(|e| format!("删除文件失败: {}", e))?;
     }
+    routing_cache::invalidate(&path);
     crate::modules::codex_proxy_runtime::release_deleted_account(account_id);
     crate::modules::codex_proxy_runtime::release_deleted_account(&crate::modules::codex_client_proxy::route_id(account_id));
     Ok(())
@@ -1139,49 +1136,14 @@ impl CodexAccountGroupRecord {
     }
 }
 
-fn codex_account_groups_path() -> Result<PathBuf, String> {
-    Ok(account::get_data_dir()?.join(CODEX_ACCOUNT_GROUPS_FILE))
-}
-
 fn load_codex_account_group_records() -> Vec<CodexAccountGroupRecord> {
-    let path = match codex_account_groups_path() {
-        Ok(path) => path,
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Codex Groups] 解析数据目录失败，跳过分组额度策略: {}",
-                error
-            ));
-            return Vec::new();
-        }
-    };
-
-    if !path.exists() {
-        return Vec::new();
-    }
-
-    let raw = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Codex Groups] 读取分组文件失败，跳过分组额度策略: path={}, error={}",
-                path.display(),
-                error
-            ));
-            return Vec::new();
-        }
-    };
-
-    match serde_json::from_str::<Vec<CodexAccountGroupRecord>>(&raw) {
-        Ok(groups) => groups,
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Codex Groups] 解析分组文件失败，跳过分组额度策略: path={}, error={}",
-                path.display(),
-                error
-            ));
-            Vec::new()
-        }
-    }
+    let result = crate::modules::account_groups_store::store(crate::modules::account_groups_store::CODEX)
+        .and_then(|store| store.snapshot())
+        .and_then(|snapshot| serde_json::from_str(&snapshot.data).map_err(|error| error.to_string()));
+    result.unwrap_or_else(|error| {
+        logger::log_warn(&format!("[Codex Groups] 读取分组额度策略失败: {error}"));
+        Vec::new()
+    })
 }
 
 /// 读取分组配置中「关闭额度刷新」的账号 ID 集合（策略 = Disabled / -1）。
@@ -1207,7 +1169,17 @@ pub fn is_quota_refresh_enabled_for_account(account_id: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    !load_quota_refresh_disabled_account_ids().contains(trimmed)
+    let records = crate::modules::account_groups_store::store(crate::modules::account_groups_store::CODEX)
+        .and_then(|store| store.groups_for_member(trimmed))
+        .and_then(|groups| serde_json::from_value::<Vec<CodexAccountGroupRecord>>(serde_json::Value::Array(groups))
+            .map_err(|error| error.to_string()));
+    match records {
+        Ok(groups) => !groups.iter().any(|group| group.policy() == CodexGroupQuotaRefreshPolicy::Disabled),
+        Err(error) => {
+            logger::log_warn(&format!("[Codex Groups] 读取账号分组额度策略失败: {error}"));
+            true
+        }
+    }
 }
 
 /// 按分组策略过滤账号 ID（剔除 Disabled），保持顺序。
@@ -1233,33 +1205,39 @@ pub fn filter_account_ids_by_quota_refresh_policy(account_ids: &[String]) -> Vec
         .collect()
 }
 
+fn load_indexed_account_detail(summary: &CodexAccountSummary) -> Option<CodexAccount> {
+    match load_account_with_summary(&summary.id, Some(summary)) {
+        Ok(account) => account,
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[Codex Account] 跳过无法读取的账号详情: account_id={}, error={}",
+                summary.id, error
+            ));
+            None
+        }
+    }
+}
+
+pub(crate) fn load_indexed_accounts_by_ids(ids: &[String]) -> Vec<CodexAccount> {
+    let selected: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    load_account_index()
+        .accounts
+        .iter()
+        .filter(|summary| selected.contains(summary.id.as_str()))
+        .filter_map(load_indexed_account_detail)
+        .filter(|account| selected.contains(account.id.as_str()))
+        .collect()
+}
+
 /// 列出所有账号
 pub fn list_accounts() -> Vec<CodexAccount> {
     let mut index = load_account_index();
     let accounts: Vec<CodexAccount> = index
         .accounts
         .iter()
-        .filter_map(
-            |summary| match load_account_with_summary(&summary.id, Some(summary)) {
-                Ok(account) => account,
-                Err(error) => {
-                    logger::log_warn(&format!(
-                        "[Codex Account] 跳过无法读取的账号详情: account_id={}, error={}",
-                        summary.id, error
-                    ));
-                    None
-                }
-            },
-        )
+        .filter_map(load_indexed_account_detail)
         .collect();
-    if sync_loaded_accounts_to_index_cache(&mut index, &accounts) {
-        if let Err(error) = save_account_index(&index) {
-            logger::log_warn(&format!(
-                "[Codex Account] 同步账号详情摘要到索引缓存失败: error={}",
-                error
-            ));
-        }
-    }
+    sync_loaded_accounts_to_index_cache(&mut index, &accounts, save_account_index);
     accounts
 }
 
@@ -1267,34 +1245,16 @@ pub fn list_accounts_checked() -> Result<Vec<CodexAccount>, String> {
     let mut index = load_account_index_checked()?;
     let mut accounts = Vec::new();
     let mut failed = Vec::new();
-    let mut missing_detail_ids = Vec::new();
-    let mut has_non_missing_failure = false;
-
     for summary in &index.accounts {
         match load_account_with_summary(&summary.id, Some(summary)) {
             Ok(Some(account)) => accounts.push(account),
-            Ok(None) => {
-                missing_detail_ids.push(summary.id.clone());
-                failed.push(format!("{}: 详情文件不存在", summary.id));
-            }
-            Err(error) => {
-                has_non_missing_failure = true;
-                failed.push(format!("{}: {}", summary.id, error));
-            }
+            Ok(None) if account_is_tombstoned(&summary.id) => continue,
+            Ok(None) => failed.push(format!("{}: 详情文件不存在", summary.id)),
+            Err(error) => failed.push(format!("{}: {}", summary.id, error)),
         }
     }
 
-    if !index.accounts.is_empty() && accounts.is_empty() {
-        if !has_non_missing_failure && missing_detail_ids.len() == index.accounts.len() {
-            logger::log_warn(&format!(
-                "[Codex Account] 账号索引仅剩缺失详情文件的孤儿记录，已清空索引: {}",
-                missing_detail_ids.join(", ")
-            ));
-            index.accounts.clear();
-            index.current_account_id = None;
-            save_account_index(&index)?;
-            return Ok(Vec::new());
-        }
+    if !failed.is_empty() && accounts.is_empty() {
         return Err(format!(
             "Codex 账号索引中有 {} 个账号，但详情文件均无法读取；已保留前端缓存，请从账号备份或本地账号文件恢复。{}",
             index.accounts.len(),
@@ -1310,9 +1270,7 @@ pub fn list_accounts_checked() -> Result<Vec<CodexAccount>, String> {
         ));
     }
 
-    if sync_loaded_accounts_to_index_cache(&mut index, &accounts) {
-        save_account_index(&index)?;
-    }
+    sync_loaded_accounts_to_index_cache(&mut index, &accounts, save_account_index);
 
     Ok(accounts)
 }

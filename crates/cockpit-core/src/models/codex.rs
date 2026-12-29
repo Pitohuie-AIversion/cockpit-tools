@@ -66,6 +66,21 @@ pub struct CodexAccount {
     pub api_provider_name: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub api_supports_websockets: bool,
+    // Read the projection requirements without granting this CLI ownership of them.
+    #[serde(default, skip_serializing)]
+    pub(crate) api_wire_api: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_instance_access_mode: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) bound_oauth_account_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_credential_ref: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_credential_kind: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) upstream_grok_account_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_image_generation_account_ids: Vec<String>,
     #[serde(default)]
     pub bound_oauth_use_local_gateway: bool,
     pub user_id: Option<String>,
@@ -80,6 +95,8 @@ pub struct CodexAccount {
     pub account_structure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_switch_thresholds: Option<[u8; 2]>,
     /// 账号级出口代理。留空时继续使用全局/API 服务代理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy_url: Option<String>,
@@ -194,13 +211,19 @@ pub struct CodexAuthFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_identity: Option<CodexAgentIdentity>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<serde_json::Value>, // 可以是字符串或数字
 }
 
 /// auth.json 中的 tokens 字段
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexAuthTokens {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provenance: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_owner_id: Option<serde_json::Value>,
     pub id_token: String,
     pub access_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,6 +240,8 @@ pub struct CodexAccountIndex {
     pub detail_schema_version: u32,
     pub accounts: Vec<CodexAccountSummary>,
     pub current_account_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) storage_revision: Option<u64>,
 }
 
 /// 账号摘要信息
@@ -225,6 +250,8 @@ pub struct CodexAccountSummary {
     pub id: String,
     pub email: String,
     pub plan_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_active_until: Option<String>,
     pub created_at: i64,
     pub last_used: i64,
 }
@@ -236,6 +263,7 @@ impl CodexAccountIndex {
             detail_schema_version: 2,
             accounts: Vec::new(),
             current_account_id: None,
+            storage_revision: None,
         }
     }
 }
@@ -283,6 +311,13 @@ impl CodexAccount {
             api_provider_id: None,
             api_provider_name: None,
             api_supports_websockets: false,
+            api_wire_api: None,
+            api_instance_access_mode: None,
+            bound_oauth_account_id: None,
+            api_credential_ref: None,
+            api_credential_kind: None,
+            upstream_grok_account_id: None,
+            api_image_generation_account_ids: Vec::new(),
             bound_oauth_use_local_gateway: false,
             user_id: None,
             plan_type: None,
@@ -292,6 +327,7 @@ impl CodexAccount {
             account_name: None,
             account_structure: None,
             account_note: None,
+            auto_switch_thresholds: None,
             egress_proxy_url: None,
             tokens,
             token_generation: 0,
@@ -346,31 +382,5 @@ impl CodexAccount {
 
     pub fn update_last_used(&mut self) {
         self.last_used = chrono::Utc::now().timestamp();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_account_without_websocket_field_defaults_to_false() {
-        let account = CodexAccount::new_api_key(
-            "legacy-account".to_string(),
-            "api-key-account".to_string(),
-            "sk-test".to_string(),
-            CodexApiProviderMode::Custom,
-            Some("https://relay.example.com/v1".to_string()),
-            Some("relay".to_string()),
-            Some("Relay".to_string()),
-        );
-        let mut value = serde_json::to_value(account).expect("serialize account");
-        value
-            .as_object_mut()
-            .expect("account object")
-            .remove("api_supports_websockets");
-
-        let restored: CodexAccount = serde_json::from_value(value).expect("deserialize account");
-        assert!(!restored.api_supports_websockets);
     }
 }

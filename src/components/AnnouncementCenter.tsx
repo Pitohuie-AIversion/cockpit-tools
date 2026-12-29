@@ -8,6 +8,9 @@ import type { Announcement, AnnouncementAction } from '../types/announcement';
 import { useAnnouncementStore } from '../stores/useAnnouncementStore';
 import { useEscCloseTopmost } from '../hooks/useEscClose';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { useApiKeyFunCampaign } from '../hooks/useApiKeyFunCampaign';
+import { APIKEY_FUN_CAMPAIGN, filterApiKeyFunCampaignAnnouncement, isApiKeyFunCampaignActive } from '../utils/apiKeyFunCampaign';
+import { ModalErrorMessage } from './ModalErrorMessage';
 import './AnnouncementCenter.css';
 
 interface AnnouncementCenterProps {
@@ -95,8 +98,15 @@ function AnnouncementSurface({
   autoRefresh,
 }: AnnouncementSurfaceProps) {
   const { t } = useTranslation();
-  const announcementState = useAnnouncementStore((state) => state.state);
+  const rawAnnouncementState = useAnnouncementStore((state) => state.state);
+  const campaignActive = useApiKeyFunCampaign();
+  const announcementState = useMemo(
+    () => filterApiKeyFunCampaignAnnouncement(rawAnnouncementState, campaignActive),
+    [rawAnnouncementState, campaignActive],
+  );
   const loading = useAnnouncementStore((state) => state.loading);
+  const error = useAnnouncementStore((state) => state.error);
+  const markingAll = useAnnouncementStore((state) => state.markingAll);
   const fetchState = useAnnouncementStore((state) => state.fetchState);
   const markAsRead = useAnnouncementStore((state) => state.markAsRead);
   const markAllAsRead = useAnnouncementStore((state) => state.markAllAsRead);
@@ -107,6 +117,7 @@ function AnnouncementSurface({
 
   const [listOpen, setListOpen] = useState(false);
   const [detailAnnouncement, setDetailAnnouncement] = useState<Announcement | null>(null);
+  const campaignDetailInactive = detailAnnouncement?.id === APIKEY_FUN_CAMPAIGN.id && !campaignActive;
   const [detailFromList, setDetailFromList] = useState(false);
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
   const listDialog = useRef<HTMLDivElement>(null);
@@ -238,9 +249,9 @@ function AnnouncementSurface({
     [announcementState.announcements],
   );
 
-  const closeDetail = async (reopenList = false) => {
-    if (detailAnnouncement && announcementState.unreadIds.includes(detailAnnouncement.id)) {
-      await markAsRead(detailAnnouncement.id);
+  const closeDetail = (reopenList = false) => {
+    if (!detailFromList && detailAnnouncement && announcementState.unreadIds.includes(detailAnnouncement.id)) {
+      void markAsRead(detailAnnouncement.id);
     }
     setDetailAnnouncement(null);
     setDetailFromList(false);
@@ -249,14 +260,14 @@ function AnnouncementSurface({
     }
   };
 
-  useEscCloseTopmost(!!detailAnnouncement && !imagePreviewUrl, () => void closeDetail(false), detailDialog);
+  useEscCloseTopmost(!!detailAnnouncement && !imagePreviewUrl, () => closeDetail(false), detailDialog);
   useEscCloseTopmost(listOpen && !detailAnnouncement && !imagePreviewUrl, () => setListOpen(false), listDialog);
 
   useEscCloseTopmost(Boolean(imagePreviewUrl), () => setImagePreviewUrl(null), imageDialog);
 
-  const handleAnnouncementClick = async (announcement: Announcement) => {
+  const handleAnnouncementClick = (announcement: Announcement) => {
     if (announcementState.unreadIds.includes(announcement.id)) {
-      await markAsRead(announcement.id);
+      void markAsRead(announcement.id);
     }
     setDetailAnnouncement(announcement);
     setDetailFromList(true);
@@ -264,12 +275,13 @@ function AnnouncementSurface({
   };
 
   const runAction = async (action: AnnouncementAction) => {
+    if (detailAnnouncement?.id === APIKEY_FUN_CAMPAIGN.id && !isApiKeyFunCampaignActive()) return;
     if (action.type === 'tab') {
       const targetPage = TAB_TARGET_PAGE_MAP[action.target];
       if (targetPage) {
         onNavigate(targetPage);
       }
-      await closeDetail(false);
+      closeDetail(false);
       return;
     }
 
@@ -281,7 +293,7 @@ function AnnouncementSurface({
           window.open(action.target, '_blank', 'noopener,noreferrer');
         }
       }
-      await closeDetail(false);
+      closeDetail(false);
       return;
     }
 
@@ -306,7 +318,7 @@ function AnnouncementSurface({
         default:
           console.warn('[Announcement] 未支持的命令动作:', action.target);
       }
-      await closeDetail(false);
+      closeDetail(false);
     }
   };
 
@@ -364,9 +376,9 @@ function AnnouncementSurface({
                       onClick={() => {
                         void markAllAsRead();
                       }}
-                      disabled={unreadCount === 0}
+                      disabled={unreadCount === 0 || markingAll}
                     >
-                      {t('announcement.markAllRead', '全部已读')}
+                      {markingAll ? t('common.processing') : t('announcement.markAllRead')}
                     </button>
                     <button
                       className="announcement-toolbar-text-btn"
@@ -375,12 +387,13 @@ function AnnouncementSurface({
                       }}
                       disabled={loading}
                     >
-                      {t('common.refresh', '刷新')}
+                      {loading ? t('common.loading') : t('common.refresh')}
                     </button>
                   </div>
                 </div>
 
-                {sortedAnnouncements.length === 0 && (
+                <ModalErrorMessage message={error} />
+                {!error && !loading && sortedAnnouncements.length === 0 && (
                   <div className="announcement-empty">{t('announcement.empty', '暂无公告')}</div>
                 )}
 
@@ -391,7 +404,7 @@ function AnnouncementSurface({
                       key={announcement.id}
                       className={`announcement-list-item ${unread ? 'is-unread' : ''}`}
                       onClick={() => {
-                        void handleAnnouncementClick(announcement);
+                        handleAnnouncementClick(announcement);
                       }}
                     >
                       <div className="announcement-list-item-top">
@@ -421,22 +434,25 @@ function AnnouncementSurface({
                 <div className="announcement-detail-header-left">
                   {detailFromList ? (
                     <button className="btn btn-secondary icon-only" onClick={() => {
-                      void closeDetail(true);
+                      closeDetail(true);
                     }} title={t('common.back', '返回')} aria-label={t('common.back', '返回')}><ChevronLeft size={14} /></button>
                   ) : null}
                   <span className={`announcement-type-chip ${sanitizeTypeClass(String(detailAnnouncement.type))}`}>
                     {currentTypeLabel(String(detailAnnouncement.type))}
                   </span>
-                  <h2 className="announcement-detail-header-title">{detailAnnouncement.title}</h2>
+                  <h2 className="announcement-detail-header-title" title={detailAnnouncement.title}>{detailAnnouncement.title}</h2>
                 </div>
-                <button className="modal-close" onClick={() => void closeDetail(false)} aria-label={t('common.close', '关闭')}>
+                <button className="modal-close" onClick={() => closeDetail(false)} aria-label={t('common.close', '关闭')}>
                   <X size={16} />
                 </button>
               </div>
 
               <div className="modal-body announcement-detail-body">
+                <ModalErrorMessage message={error} />
                 <div className="announcement-detail-time">{formatTimeAgo(detailAnnouncement.createdAt, translateText)}</div>
-                <div className="announcement-detail-content">{detailAnnouncement.content}</div>
+                <div className="announcement-detail-content">
+                  {campaignDetailInactive ? t('apiKeyFun.campaign.inactive') : detailAnnouncement.content}
+                </div>
 
                 {detailAnnouncement.images && detailAnnouncement.images.length > 0 && (
                   <div className="announcement-images-grid">
@@ -450,10 +466,17 @@ function AnnouncementSurface({
                               src={image.url}
                               alt={image.alt || image.label || ''}
                               className="announcement-image"
-                              onClick={() => {
-                                if (isSafeUrl(image.url)) {
+                              role={isSafeUrl(image.url) ? 'button' : undefined}
+                              tabIndex={isSafeUrl(image.url) ? 0 : undefined}
+                              aria-label={isSafeUrl(image.url) ? t('announcement.clickToEnlarge') : undefined}
+                              onKeyDown={(event) => {
+                                if (isSafeUrl(image.url) && (event.key === 'Enter' || event.key === ' ')) {
+                                  event.preventDefault();
                                   setImagePreviewUrl(image.url);
                                 }
+                              }}
+                              onClick={() => {
+                                if (isSafeUrl(image.url)) setImagePreviewUrl(image.url);
                               }}
                               onError={() => {
                                 setFailedImages((previous) => {
@@ -477,12 +500,13 @@ function AnnouncementSurface({
               </div>
 
               <div className="modal-footer">
-                <button className="btn btn-secondary" onClick={() => void closeDetail(false)}>
+                <button className="btn btn-secondary" onClick={() => closeDetail(false)}>
                   {detailAnnouncement.action ? t('announcement.later', '稍后再说') : t('announcement.gotIt', '知道了')}
                 </button>
                 {detailAnnouncement.action ? (
                   <button
                     className="btn btn-primary"
+                    disabled={campaignDetailInactive}
                     onClick={() => {
                       void runAction(detailAnnouncement.action as AnnouncementAction);
                     }}
@@ -507,7 +531,7 @@ function AnnouncementSurface({
               >
                 <X size={18} />
               </button>
-              <img src={imagePreviewUrl} alt="preview" className="announcement-image-preview" />
+              <img src={imagePreviewUrl} alt={detailAnnouncement?.title || t('announcement.title')} className="announcement-image-preview" />
             </div>
           </div>,
         )}

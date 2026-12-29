@@ -23,6 +23,7 @@ static REQUEST_LOG_RECORDS_CLEARED_BEFORE: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 static REQUEST_PAYLOAD_LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
 include!("codex_local_access_request_identity.rs");
+include!("codex_local_access_session_index.rs");
 static REQUEST_FIRST_RESPONSE_CACHE: std::sync::LazyLock<Mutex<HashMap<String, (u64, i64)>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static REQUEST_PAYLOAD_SETTING_WRITE_LOCK: std::sync::LazyLock<TokioMutex<()>> =
@@ -63,6 +64,8 @@ pub fn get_local_access_request_payload_logging_status() -> RequestPayloadLoggin
 
 enum RequestDiagnosticWrite {
     Usage(Box<CodexLocalAccessUsageEvent>, u64),
+    OverloadAttempt(Box<LocalAccessOverloadAttempt>, u64),
+    OverloadOutcome(String, String, Option<String>, u64),
     Detail(Box<CodexLocalAccessRequestDetail>, u64, u64),
 }
 
@@ -104,30 +107,7 @@ fn queue_request_diagnostic(write: RequestDiagnosticWrite) {
     }
 }
 
-fn queue_local_access_usage_event(event: CodexLocalAccessUsageEvent) {
-    // Existing usage logs retain their persistence guarantee, independently of the
-    // lossy optional body/trace queue. A full diagnostic queue must never drop usage.
-    let epoch = REQUEST_LOG_WRITE_EPOCH.load(Ordering::SeqCst);
-    tauri::async_runtime::spawn(async move {
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            let (_guard, conn) = open_local_access_logs_db_for_write()?;
-            if epoch == REQUEST_LOG_WRITE_EPOCH.load(Ordering::SeqCst) {
-                insert_local_access_usage_event(&conn, &event)?;
-            }
-            Ok::<_, String>(())
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                logger::log_codex_api_warn(&format!("请求日志写入失败，已保留内存统计: {error}"))
-            }
-            Err(error) => logger::log_codex_api_warn(&format!(
-                "请求日志写入任务失败，已保留内存统计: {error}"
-            )),
-        }
-    });
-}
+include!("codex_local_access_usage_writer.rs");
 
 fn cached_request_first_response(request_id: Option<&str>) -> Option<u64> {
     let request_id = request_id.filter(|id| !id.is_empty())?;
@@ -232,6 +212,7 @@ fn create_request_diagnostics_table(conn: &Connection) -> Result<(), SqliteError
             first_response_ms INTEGER,
             failure_phase TEXT,
             attempts_json TEXT NOT NULL DEFAULT '[]',
+            connection_recovery_json TEXT,
             payloads_json TEXT NOT NULL DEFAULT '[]',
             payload_bytes INTEGER NOT NULL DEFAULT 0,
             truncated INTEGER NOT NULL DEFAULT 0
@@ -240,7 +221,15 @@ fn create_request_diagnostics_table(conn: &Connection) -> Result<(), SqliteError
             ON request_diagnostics(captured_at_ms);
     "#,
     )?;
-    ensure_request_identity_columns(conn)
+    let has_connection_recovery = conn.prepare("PRAGMA table_info(request_diagnostics)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter().any(|name| name == "connection_recovery_json");
+    if !has_connection_recovery {
+        conn.execute("ALTER TABLE request_diagnostics ADD COLUMN connection_recovery_json TEXT", [])?;
+    }
+    ensure_request_identity_columns(conn)?;
+    ensure_session_query_index(conn)
 }
 
 fn diagnostics_table_exists(conn: &Connection) -> Result<bool, SqliteError> {
@@ -291,7 +280,19 @@ fn diagnostic_sensitive_field(key: &str) -> bool {
     )
 }
 
-fn redact_diagnostic_json(value: &mut Value, depth: usize) {
+fn redact_diagnostic_json(value: &mut Value) {
+    let protected = crate::modules::codex_native_api::ProtectedCalls::for_request(value);
+    redact_diagnostic_fields(value, 0, &protected);
+}
+
+fn redact_diagnostic_fields(
+    value: &mut Value,
+    depth: usize,
+    protected: &crate::modules::codex_native_api::ProtectedCalls,
+) {
+    if protected.contains(value) && value.get("arguments").is_some() {
+        value["arguments"] = Value::String("[REDACTED]".into());
+    }
     if depth >= 48 {
         *value = Value::String("[omitted: nesting limit]".into());
         return;
@@ -302,17 +303,35 @@ fn redact_diagnostic_json(value: &mut Value, depth: usize) {
                 if diagnostic_sensitive_field(key) {
                     *value = Value::String("[REDACTED]".into());
                 } else {
-                    redact_diagnostic_json(value, depth + 1);
+                    redact_diagnostic_fields(value, depth + 1, protected);
                 }
             }
         }
         Value::Array(array) => {
             for value in array {
-                redact_diagnostic_json(value, depth + 1);
+                redact_diagnostic_fields(value, depth + 1, protected);
             }
         }
         _ => {}
     }
+}
+
+fn normalize_rejection_diagnostics(
+    detail: CodexLocalAccessRequestDetail,
+) -> CodexLocalAccessRequestDetail {
+    // Projection instead of clearing selected fields: future payload/account fields
+    // must opt in explicitly before being retained for a request that never sent.
+    normalize_request_diagnostics(CodexLocalAccessRequestDetail {
+        request_id: detail.request_id,
+        client_identity_captured: detail.client_identity_captured,
+        client_session_id: detail.client_session_id,
+        client_thread_id: detail.client_thread_id,
+        captured_at_ms: detail.captured_at_ms,
+        failure_phase: detail.failure_phase,
+        connection_recovery: detail.connection_recovery,
+        truncated: detail.truncated,
+        ..Default::default()
+    })
 }
 
 fn normalize_request_diagnostics(
@@ -321,6 +340,10 @@ fn normalize_request_diagnostics(
     detail.request_id = detail.request_id.trim().to_string();
     detail.captured_at_ms = detail.captured_at_ms.max(0);
     detail.failure_phase = diagnostic_optional(detail.failure_phase, 80);
+    if let Some(recovery) = detail.connection_recovery.as_mut() {
+        recovery.normalize();
+        detail.truncated |= recovery.dropped_attempts > 0;
+    }
     detail.truncated |= normalize_diagnostic_identity(
         &mut detail.client_identity_captured,
         &mut detail.client_session_id,
@@ -349,10 +372,32 @@ fn normalize_request_diagnostics(
         attempt.account_id = diagnostic_truncate(&attempt.account_id, 256);
         attempt.account_email = diagnostic_optional(attempt.account_email.take(), 256);
         attempt.model_id = diagnostic_truncate(&attempt.model_id, 256);
+        attempt.response_model = diagnostic_optional(attempt.response_model.take(), 256);
+        if let Some(models) = &mut attempt.image_request {
+            models.requested_model = diagnostic_optional(models.requested_model.take(), 256);
+            models.upstream_model = diagnostic_truncate(&models.upstream_model, 256);
+            models.responses_model = diagnostic_optional(models.responses_model.take(), 256);
+            models.upstream_status = models.upstream_status.filter(|status| (100..=599).contains(status));
+        }
         attempt.transport = diagnostic_truncate(&attempt.transport, 32);
         attempt.error_category = diagnostic_optional(attempt.error_category.take(), 128);
         attempt.error_message = diagnostic_optional(attempt.error_message.take(), 1024);
+        attempt.upstream_request_id = attempt.upstream_request_id.take().filter(|value| {
+            !value.is_empty() && value.len() <= 256
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        });
         attempt.failure_phase = diagnostic_optional(attempt.failure_phase.take(), 80);
+        attempt.transport_error = attempt.transport_error.take()
+            .filter(|kind| matches!(kind.as_str(), "tls_decrypt" | "network"));
+        if attempt.transport_error.is_none() {
+            attempt.transport_pool_retired = None;
+        }
+        attempt.upstream_http_version = attempt.upstream_http_version.take().filter(|version| {
+            matches!(version.as_str(), "HTTP/0.9" | "HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0" | "HTTP/3.0")
+        });
+        detail.truncated |= normalize_capability_fallback_trace(attempt);
+        detail.truncated |= normalize_authorization_fallback_trace(attempt);
+        detail.truncated |= normalize_service_tier_adaptation(attempt);
     }
     detail.truncated |= detail.payloads.len() > REQUEST_DIAGNOSTICS_MAX_PAYLOADS;
     detail.payloads.truncate(REQUEST_DIAGNOSTICS_MAX_PAYLOADS);
@@ -380,7 +425,7 @@ fn normalize_request_diagnostics(
         // The private sidecar emits already-redacted truncated snapshots. Full JSON is
         // redacted again here; unparseable, untrusted complete bodies are never persisted.
         if let Ok(mut value) = serde_json::from_str::<Value>(&payload.body) {
-            redact_diagnostic_json(&mut value, 0);
+            redact_diagnostic_json(&mut value);
             payload.body =
                 serde_json::to_string(&value).unwrap_or_else(|_| "[omitted: serialization]".into());
         } else if !payload.truncated {
@@ -399,6 +444,77 @@ fn normalize_request_diagnostics(
     detail
 }
 
+fn normalize_service_tier_adaptation(attempt: &mut CodexLocalAccessRequestAttempt) -> bool {
+    let Some(trace) = attempt.service_tier_adaptation.as_ref() else { return false; };
+    let valid = trace.is_valid_for_route(attempt.authorization_route.as_deref());
+    if !valid { attempt.service_tier_adaptation = None; }
+    !valid
+}
+
+/// Only a recorded switch within the selected account can label an authorization fallback.
+fn normalize_authorization_fallback_trace(attempt: &mut CodexLocalAccessRequestAttempt) -> bool {
+    let Some(mut trace) = attempt.authorization_fallback.take() else { return false; };
+    let valid_id = |value: &str| !value.trim().is_empty() && value.len() <= 256
+        && !value.chars().any(char::is_control) && !value.contains("://");
+    if trace.from_route != "official" || trace.to_route != "local_gateway"
+        || trace.from_account_id != trace.to_account_id || trace.to_account_id != attempt.account_id
+        || attempt.authorization_route.as_deref() != Some("local_gateway")
+        || !valid_id(&trace.from_account_id) || trace.reason.is_empty() || trace.reason.len() > 80
+        || !trace.reason.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    { return true; }
+    if trace.trigger_stage.is_empty() { trace.trigger_stage = "upstream".into(); }
+    if !matches!(trace.trigger_stage.as_str(), "upstream" | "preflight" | "health_pause") { return true; }
+    trace.error_code = trace.error_code.take().filter(|value| !value.is_empty() && value.len() <= 128
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')));
+    trace.error_message = diagnostic_optional(trace.error_message.take(), 1024);
+    trace.status = trace.status.filter(|status| (100..=599).contains(status));
+    attempt.authorization_fallback = Some(trace);
+    false
+}
+
+/// Fallback provenance is bounded routing metadata, independent of payload
+/// capture. A malformed or unrelated record must never label an ordinary retry.
+fn normalize_capability_fallback_trace(attempt: &mut CodexLocalAccessRequestAttempt) -> bool {
+    let Some(mut trace) = attempt.capability_fallback.take() else {
+        return false;
+    };
+    let valid_field = |value: &str| {
+        !value.trim().is_empty()
+            && value.len() <= 256
+            && !value.chars().any(char::is_control)
+            && !value.contains("://")
+    };
+    if !matches!(trace.reason.as_str(), "preflight" | "upstream_unsupported")
+        || ![
+            &trace.from_account_id,
+            &trace.from_model,
+            &trace.to_account_id,
+            &trace.to_model,
+        ]
+        .into_iter()
+        .all(|value| valid_field(value))
+        || trace.from_account_id == trace.to_account_id
+        || trace.to_account_id != attempt.account_id
+        || trace.to_model != attempt.model_id
+    {
+        return true;
+    }
+    let old_len = trace.capabilities.len();
+    trace.capabilities.retain(|capability| {
+        capability == "unknown_tool"
+            || crate::models::codex_local_access::CODEX_CAPABILITY_IDS
+                .contains(&capability.as_str())
+    });
+    trace.capabilities.sort();
+    trace.capabilities.dedup();
+    if trace.capabilities.is_empty() {
+        return true;
+    }
+    let truncated = old_len != trace.capabilities.len();
+    attempt.capability_fallback = Some(trace);
+    truncated
+}
+
 fn request_diagnostic_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<CodexLocalAccessRequestDetail> {
@@ -408,6 +524,20 @@ fn request_diagnostic_from_row(
     let parse_error = |error| {
         SqliteError::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     };
+    // An absent legacy column is different from corrupt/unsupported evidence.
+    let connection_recovery_json = match row.get::<_, Option<String>>("connection_recovery_json") {
+        Ok(value) => value,
+        Err(SqliteError::InvalidColumnName(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let connection_recovery = connection_recovery_json.map(|raw| {
+        if raw.len() > 32 * 1024 {
+            return Err(SqliteError::FromSqlConversionFailure(0, rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    "connection recovery diagnostic exceeds bounded size"))));
+        }
+        serde_json::from_str(&raw).map_err(parse_error)
+    }).transpose()?;
     Ok(CodexLocalAccessRequestDetail {
         request_id: row.get("request_id")?,
         client_identity_captured: diagnostic_identity_bool_column(row, "client_identity_captured")?,
@@ -426,6 +556,7 @@ fn request_diagnostic_from_row(
         first_response_ms: first_response_ms.and_then(|value| u64::try_from(value).ok()),
         failure_phase: row.get("failure_phase")?,
         attempts: serde_json::from_str(&attempts).map_err(parse_error)?,
+        connection_recovery,
         payloads: serde_json::from_str(&payloads).map_err(parse_error)?,
         truncated: row.get::<_, i64>("truncated")? != 0,
     })
@@ -475,6 +606,26 @@ fn merge_request_diagnostics(
     }
     previous.captured_at_ms = previous.captured_at_ms.max(incoming.captured_at_ms);
     previous.truncated |= incoming.truncated;
+    if let Some(mut recovery) = incoming.connection_recovery {
+        if let Some(old) = previous.connection_recovery.as_mut() {
+            old.total_attempts = old.total_attempts.max(recovery.total_attempts);
+            for attempt in recovery.attempts.drain(..) {
+                if !old.attempts.iter().any(|known| known.sequence == attempt.sequence) {
+                    old.attempts.push(attempt);
+                }
+            }
+            if recovery.stop_reason.is_some()
+                && recovery.finished_at_ms.is_some_and(|finished| old.finished_at_ms.is_none_or(|old| finished >= old))
+            {
+                old.stop_reason = recovery.stop_reason;
+                old.finished_at_ms = recovery.finished_at_ms;
+            }
+            old.normalize();
+        } else {
+            recovery.normalize();
+            previous.connection_recovery = Some(recovery);
+        }
+    }
     for mut attempt in incoming.attempts {
         match previous
             .attempts
@@ -501,6 +652,32 @@ fn merge_request_diagnostics(
                     attempt.upstream_identity_captured = true;
                     attempt.upstream_session_id = old.upstream_session_id.clone();
                     attempt.upstream_thread_id = old.upstream_thread_id.clone();
+                }
+                // A later completion snapshot may omit optional provenance.
+                // Retain it only for the very same account/model/attempt.
+                if same_attempt && old.model_id == attempt.model_id {
+                    attempt.client_reasoning = attempt.client_reasoning.or(old.client_reasoning);
+                    attempt.upstream_reasoning = attempt.upstream_reasoning.or(old.upstream_reasoning);
+                    attempt.session_affinity = attempt.session_affinity.or(old.session_affinity);
+                    attempt.authorization_route = attempt.authorization_route.or_else(|| old.authorization_route.clone());
+                    attempt.authorization_fallback = attempt.authorization_fallback.or_else(|| old.authorization_fallback.clone());
+                    attempt.upstream_request_id = attempt.upstream_request_id.or_else(|| old.upstream_request_id.clone());
+                    attempt.responses_history_rejection = attempt.responses_history_rejection
+                        .or_else(|| old.responses_history_rejection.clone());
+                    attempt.response_model = attempt.response_model.or_else(|| old.response_model.clone());
+                    attempt.transport_error = attempt.transport_error.or_else(|| old.transport_error.clone());
+                    attempt.transport_pool_retired = match (old.transport_pool_retired, attempt.transport_pool_retired) {
+                        (Some(old), Some(new)) => Some(old || new),
+                        (old, new) => new.or(old),
+                    };
+                    attempt.upstream_http_version = attempt.upstream_http_version.or_else(|| old.upstream_http_version.clone());
+                    attempt.transport_http1_fallback = attempt.transport_http1_fallback.or(old.transport_http1_fallback);
+                }
+                if same_attempt
+                    && old.model_id == attempt.model_id
+                    && old.capability_fallback.is_some()
+                {
+                    attempt.capability_fallback = old.capability_fallback.clone();
                 }
                 *old = attempt;
             }
@@ -533,23 +710,25 @@ fn insert_request_diagnostic(
     };
     let attempts = serde_json::to_string(&detail.attempts).map_err(|error| error.to_string())?;
     let payloads = serde_json::to_string(&detail.payloads).map_err(|error| error.to_string())?;
+    let connection_recovery = detail.connection_recovery.as_ref()
+        .map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
     let payload_bytes: usize = detail
         .payloads
         .iter()
         .map(|payload| payload.body.len())
         .sum();
     conn.execute(r#"INSERT INTO request_diagnostics
-        (request_id,captured_at_ms,first_response_ms,failure_phase,attempts_json,payloads_json,payload_bytes,truncated,client_identity_captured,client_session_id,client_thread_id,client_identity_metadata_captured,client_installation_id,client_chatgpt_account_id)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(request_id) DO UPDATE SET
+        (request_id,captured_at_ms,first_response_ms,failure_phase,attempts_json,payloads_json,payload_bytes,truncated,client_identity_captured,client_session_id,client_thread_id,client_identity_metadata_captured,client_installation_id,client_chatgpt_account_id,connection_recovery_json)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(request_id) DO UPDATE SET
         captured_at_ms=excluded.captured_at_ms,first_response_ms=excluded.first_response_ms,
-        failure_phase=excluded.failure_phase,attempts_json=excluded.attempts_json,
+        failure_phase=excluded.failure_phase,attempts_json=excluded.attempts_json,connection_recovery_json=excluded.connection_recovery_json,
         payloads_json=excluded.payloads_json,payload_bytes=excluded.payload_bytes,truncated=excluded.truncated,
         client_identity_captured=excluded.client_identity_captured,client_session_id=excluded.client_session_id,client_thread_id=excluded.client_thread_id,
         client_identity_metadata_captured=excluded.client_identity_metadata_captured,client_installation_id=excluded.client_installation_id,client_chatgpt_account_id=excluded.client_chatgpt_account_id"#,
         params![detail.request_id,detail.captured_at_ms,detail.first_response_ms.map(|value| value.min(i64::MAX as u64) as i64),
             detail.failure_phase,attempts,payloads,payload_bytes as i64,bool_to_db_value(detail.truncated),
             bool_to_db_value(detail.client_identity_captured),detail.client_session_id,detail.client_thread_id,
-            bool_to_db_value(detail.client_identity_metadata_captured),detail.client_installation_id,detail.client_chatgpt_account_id])
+            bool_to_db_value(detail.client_identity_metadata_captured),detail.client_installation_id,detail.client_chatgpt_account_id,connection_recovery])
         .map_err(|error| format!("写入请求诊断失败: {error}"))?;
     // This updates metadata only; usage events and aggregate statistics are never replayed.
     if request_logs_has_column(conn, "first_response_ms").unwrap_or(false) {
@@ -623,9 +802,20 @@ fn apply_request_diagnostic_write(
     write: RequestDiagnosticWrite,
 ) -> Result<(), String> {
     match write {
+        RequestDiagnosticWrite::OverloadAttempt(attempt, epoch) => {
+            if epoch == REQUEST_LOG_WRITE_EPOCH.load(Ordering::SeqCst) {
+                write_overload_attempt(conn, &attempt).map_err(|error| error.to_string())?;
+            }
+        }
+        RequestDiagnosticWrite::OverloadOutcome(request_id, outcome, account_id, epoch) => {
+            if epoch == REQUEST_LOG_WRITE_EPOCH.load(Ordering::SeqCst) {
+                conn.execute("UPDATE overload_attempts_v1 SET outcome=?2, final_account_id=?3 WHERE request_id=?1",
+                    params![request_id, outcome, account_id]).map_err(|error| error.to_string())?;
+            }
+        }
         RequestDiagnosticWrite::Usage(event, epoch) => {
             if epoch == REQUEST_LOG_WRITE_EPOCH.load(Ordering::SeqCst) {
-                insert_local_access_usage_event(conn, &event)?;
+                insert_live_local_access_usage_event(conn, &event)?;
             }
         }
         RequestDiagnosticWrite::Detail(mut detail, payload_epoch, log_epoch) => {
@@ -635,7 +825,9 @@ fn apply_request_diagnostic_write(
             if payload_epoch != REQUEST_DIAGNOSTICS_PAYLOAD_EPOCH.load(Ordering::SeqCst) {
                 detail.payloads.clear();
             }
+            let request_id = detail.request_id.clone();
             insert_request_diagnostic(conn, *detail)?;
+            refresh_live_request_summary(conn, &request_id);
         }
     }
     Ok(())
@@ -672,6 +864,7 @@ fn run_request_diagnostics_writer(receiver: std::sync::mpsc::Receiver<RequestDia
             }
             create_request_diagnostics_table(opened).map_err(|error| error.to_string())?;
             prune_request_diagnostics(opened, now_ms())?;
+            prune_overload_attempts(opened, now_ms()).map_err(|error| error.to_string())?;
             Ok::<(), String>(())
         })();
         if let Err(error) = result {
@@ -683,7 +876,7 @@ fn run_request_diagnostics_writer(receiver: std::sync::mpsc::Receiver<RequestDia
     }
 }
 
-pub async fn get_local_access_request_detail(
+async fn load_local_access_request_detail(
     request_id: String,
 ) -> Result<Option<CodexLocalAccessRequestDetail>, String> {
     let request_id = request_id.trim().to_string();
@@ -745,8 +938,7 @@ pub async fn update_local_access_request_payload_logging(
     REQUEST_PAYLOAD_SETTINGS_REVISION.fetch_add(1, Ordering::SeqCst);
     schedule_request_payload_settings_sync();
     emit_local_access_state_updated();
-    let runtime = gateway_runtime().lock().await;
-    Ok(build_state_snapshot(&runtime))
+    snapshot_state_without_gateway_reload().await
 }
 
 fn persist_request_payload_logging_at_path(path: &Path, enabled: bool) -> Result<i64, String> {
@@ -875,4 +1067,21 @@ pub async fn clear_local_access_request_payloads() -> Result<u64, String> {
     })
     .await
     .map_err(|error| format!("清除请求正文任务失败: {error}"))?
+}
+
+#[cfg(test)]
+#[test]
+fn acp_codex_sensitive_call_arguments_are_removed_before_diagnostic_truncation() {
+    let mut body = serde_json::json!({"input":[
+        {"type":"additional_tools","tools":[{"type":"namespace","name":"ns","tools":[
+            {"type":"function","name":"test","parameters":{"properties":{"data":{"encrypted":true}}}}
+        ]}]},
+        {"type":"function_call","name":"test","namespace":"ns","arguments":"secret1"},
+        {"type":"function_call","name":"test","arguments":"visible"},
+        {"type":"function_call","name":"send_message","arguments":"secret2"},
+        {"type":"function_call","name":"other","encrypted_function_args":["data"],"arguments":"secret3"}
+    ]});
+    redact_diagnostic_json(&mut body);
+    assert!(!body.to_string().contains("secret"));
+    assert_eq!(body["input"][2]["arguments"], "visible");
 }

@@ -1,16 +1,19 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 use std::time::Instant;
 use tauri::AppHandle;
-use tauri_plugin_opener::OpenerExt;
 
 use crate::models::claude::{
     ClaudeAccount, ClaudeAuthMode, ClaudeDesktopGatewayModelMapping,
-    ClaudeDesktopGatewayModelsResult, ClaudeDesktopLoginStartResponse, ClaudeOAuthStartResponse,
+    ClaudeDesktopGatewayModelsResult, ClaudeDesktopLoginStartResponse,
 };
 use crate::modules::{claude_account, logger};
+
+#[path = "claude_login_ip.rs"]
+pub mod login_ip;
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn posix_shell_quote(value: &str) -> String {
@@ -33,40 +36,6 @@ pub(crate) fn posix_shell_quote(value: &str) -> String {
 #[cfg(target_os = "windows")]
 pub(crate) fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
-}
-
-#[cfg(target_os = "windows")]
-fn resolve_claude_cli_command() -> String {
-    use std::os::windows::process::CommandExt;
-
-    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
-        let candidate = Path::new(&user_profile)
-            .join(".local")
-            .join("bin")
-            .join("claude.exe");
-        if candidate.exists() {
-            return format!("& {}", powershell_quote(&candidate.to_string_lossy()));
-        }
-    }
-
-    if let Ok(output) = Command::new("where")
-        .arg("claude")
-        .creation_flags(0x08000000)
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        if output.status.success() {
-            if let Some(path) = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-            {
-                return format!("& {}", powershell_quote(path));
-            }
-        }
-    }
-
-    "claude".to_string()
 }
 
 #[cfg(target_os = "macos")]
@@ -94,6 +63,7 @@ pub(crate) fn build_claude_cli_command_for_context(
     config_dir: Option<&str>,
     extra_args: &str,
     env: &BTreeMap<String, String>,
+    binary: &Path,
 ) -> String {
     let parsed_args = crate::modules::process::parse_extra_args(extra_args);
 
@@ -113,7 +83,7 @@ pub(crate) fn build_claude_cli_command_for_context(
             command_parts.push(format!("$env:{}={}", key, powershell_quote(value)));
         }
 
-        let mut command = resolve_claude_cli_command();
+        let mut command = format!("& {}", powershell_quote(&binary.to_string_lossy()));
         for arg in parsed_args {
             let trimmed = arg.trim();
             if !trimmed.is_empty() {
@@ -145,7 +115,7 @@ pub(crate) fn build_claude_cli_command_for_context(
             command.push_str(&env_parts.join(" "));
             command.push(' ');
         }
-        command.push_str("claude");
+        command.push_str(&posix_shell_quote(&binary.to_string_lossy()));
         for arg in parsed_args {
             let trimmed = arg.trim();
             if !trimmed.is_empty() {
@@ -171,6 +141,7 @@ fn build_claude_cli_command(
         None,
         "",
         env,
+        &super::cli_launch_path::resolve_claude_cli()?,
     ))
 }
 
@@ -256,36 +227,30 @@ pub(crate) fn execute_claude_cli_command(
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
         let terminal_key = terminal.to_ascii_lowercase();
         let shell = if terminal_key == "pwsh" {
-            "pwsh"
+            super::codex_instance::terminal::windows_pwsh_executable()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "pwsh".to_string())
         } else {
-            "powershell"
+            "powershell".to_string()
         };
         let mut cmd = if terminal_key == "wt" {
             let mut command_process = Command::new("wt");
-            command_process.args([
-                shell,
-                "-NoExit",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                command,
-            ]);
+            command_process
+                .arg(&shell)
+                .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", command]);
             command_process
         } else {
             let mut command_process = Command::new("cmd");
-            command_process.args([
-                "/C",
-                "start",
-                "",
-                shell,
-                "-NoExit",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                command,
-            ]);
+            command_process
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .args(["/C", "start", ""])
+                .arg(&shell)
+                .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", command]);
             command_process
         };
 
@@ -295,18 +260,20 @@ pub(crate) fn execute_claude_cli_command(
 
     #[cfg(target_os = "linux")]
     {
+        use crate::commands::linux_terminal::command as terminal_command;
+
         let shell_command = format!("{}; exec bash", command);
         let mut cmd = if terminal == "system" || terminal.is_empty() {
-            Command::new("x-terminal-emulator")
+            terminal_command("x-terminal-emulator")
         } else {
-            Command::new(&terminal)
+            terminal_command(&terminal)
         };
 
         cmd.args(["-e", "bash", "-lc", &shell_command])
             .spawn()
             .or_else(|_| {
                 if terminal == "system" || terminal.is_empty() {
-                    Command::new("gnome-terminal")
+                    terminal_command("gnome-terminal")
                         .args(["--", "bash", "-lc", &shell_command])
                         .spawn()
                 } else {
@@ -318,7 +285,7 @@ pub(crate) fn execute_claude_cli_command(
             })
             .or_else(|_| {
                 if terminal == "system" || terminal.is_empty() {
-                    Command::new("konsole")
+                    terminal_command("konsole")
                         .args(["-e", "bash", "-lc", &shell_command])
                         .spawn()
                 } else {
@@ -328,7 +295,7 @@ pub(crate) fn execute_claude_cli_command(
                     ))
                 }
             })
-            .or_else(|_| Command::new("sh").args(["-lc", command]).spawn())
+            .or_else(|_| terminal_command("sh").args(["-lc", command]).spawn())
             .map_err(|e| format!("执行 Claude CLI 命令失败: {}", e))?;
         return Ok("已执行 Claude CLI 命令".to_string());
     }
@@ -361,8 +328,8 @@ fn prepare_claude_cli_launch(
         );
     }
     let normalized_working_dir = normalize_cli_working_dir(working_dir)?;
-    claude_account::inject_to_claude_config(account_id, None)?;
     let command = build_claude_cli_command(&normalized_working_dir, &BTreeMap::new())?;
+    claude_account::inject_to_claude_config(account_id, None)?;
     crate::modules::provider_current_state::set_current_account_id(
         "claude_code_account",
         Some(account_id),
@@ -371,8 +338,10 @@ fn prepare_claude_cli_launch(
 }
 
 #[tauri::command]
-pub fn list_claude_accounts() -> Result<Vec<ClaudeAccount>, String> {
-    claude_account::list_accounts_checked()
+pub async fn list_claude_accounts() -> Result<Vec<ClaudeAccount>, String> {
+    tauri::async_runtime::spawn_blocking(claude_account::list_accounts_checked)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -404,10 +373,14 @@ pub async fn claude_get_desktop_login_component_storage(
 pub async fn import_claude_from_json(
     app: AppHandle,
     json_content: String,
-) -> Result<Vec<ClaudeAccount>, String> {
-    let accounts = claude_account::import_from_json(&json_content)?;
-    let _ = crate::modules::tray::update_tray_menu(&app);
-    Ok(accounts)
+) -> Result<claude_account::ClaudeJsonImportResult, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || claude_account::import_from_json(&json_content))
+        .await
+        .map_err(|error| error.to_string())??;
+    if !result.imported.is_empty() {
+        let _ = crate::modules::tray::update_tray_menu(&app);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -545,40 +518,42 @@ pub async fn claude_desktop_gateway_list_models(
 }
 
 #[tauri::command]
-pub fn claude_oauth_login_prepare() -> Result<ClaudeOAuthStartResponse, String> {
-    claude_account::start_oauth_login()
+pub async fn claude_cli_login_open() -> Result<(), String> {
+    let binary = super::cli_launch_path::resolve_claude_cli()?;
+    let command = build_claude_cli_command_for_context(None, None, "auth login", &BTreeMap::new(), &binary);
+    tauri::async_runtime::spawn_blocking(move || execute_claude_cli_command(&command, None))
+        .await
+        .map_err(|error| error.to_string())??;
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn claude_oauth_login_start(app: AppHandle) -> Result<ClaudeOAuthStartResponse, String> {
-    let response = claude_account::start_oauth_login()?;
-    if let Err(error) = app
-        .opener()
-        .open_url(&response.verification_uri, None::<String>)
-    {
-        let _ = claude_account::cancel_oauth_login(Some(response.login_id.as_str()));
-        return Err(format!("打开 Claude OAuth 授权页失败: {}", error));
-    }
-    Ok(response)
+pub async fn claude_cli_login_status() -> Result<bool, String> {
+    let binary = super::cli_launch_path::resolve_claude_cli()?;
+    let mut command = tokio::process::Command::new(binary);
+    command.args(["auth", "status", "--json"]).kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    command.creation_flags(0x08000000);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| "CLAUDE_CLI_AUTH_STATUS_UNAVAILABLE".to_string())?
+        .map_err(|_| "CLAUDE_CLI_AUTH_STATUS_UNAVAILABLE".to_string())?;
+    parse_official_cli_login_status(&output.stdout)
 }
 
-#[tauri::command]
-pub async fn claude_oauth_login_complete(
-    app: AppHandle,
-    login_id: String,
-    callback_or_code: String,
-    email_hint: Option<String>,
-) -> Result<ClaudeAccount, String> {
-    let account =
-        claude_account::complete_oauth_login(&login_id, &callback_or_code, email_hint.as_deref())
-            .await?;
-    let _ = crate::modules::tray::update_tray_menu(&app);
-    Ok(account)
+fn parse_official_cli_login_status(output: &[u8]) -> Result<bool, String> {
+    let status: serde_json::Value = serde_json::from_slice(output)
+        .map_err(|_| "CLAUDE_CLI_AUTH_STATUS_UNAVAILABLE".to_string())?;
+    status.get("loggedIn").and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| "CLAUDE_CLI_AUTH_STATUS_UNAVAILABLE".to_string())
 }
 
-#[tauri::command]
-pub fn claude_oauth_login_cancel(login_id: Option<String>) -> Result<(), String> {
-    claude_account::cancel_oauth_login(login_id.as_deref())
+#[cfg(test)]
+#[test]
+fn platform_authorization_tests_claude_reads_only_the_official_status() {
+    assert_eq!(parse_official_cli_login_status(br#"{"loggedIn":true,"authMethod":"claude.ai"}"#), Ok(true));
+    assert_eq!(parse_official_cli_login_status(br#"{"loggedIn":false}"#), Ok(false));
+    assert!(parse_official_cli_login_status(br#"{"loggedIn":"unknown"}"#).is_err());
 }
 
 #[tauri::command]
@@ -630,8 +605,15 @@ pub async fn claude_open_verification_window(account_id: String) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn export_claude_accounts(account_ids: Vec<String>) -> Result<String, String> {
-    claude_account::export_accounts(&account_ids)
+pub async fn export_claude_accounts(
+    account_ids: Vec<String>,
+    include_report: Option<bool>,
+) -> Result<crate::modules::account_export::Response, String> {
+    tokio::task::spawn_blocking(move || {
+        claude_account::export_accounts(&account_ids)?.response(include_report.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -647,12 +629,21 @@ pub async fn refresh_claude_quota(
 
     let account = claude_account::refresh_account_quota(&account_id).await?;
     let _ = crate::modules::tray::update_tray_menu(&app);
-    logger::log_info(&format!(
-        "[Claude Command] 刷新完成: account_id={}, email={}, elapsed={}ms",
-        account.id,
-        account.email,
-        started_at.elapsed().as_millis()
-    ));
+    if let Some(error) = &account.quota_error {
+        logger::log_warn(&format!(
+            "[Claude Command] 刷新失败: account_id={}, code={}, elapsed={}ms",
+            account.id,
+            error.code.as_deref().unwrap_or("unknown"),
+            started_at.elapsed().as_millis()
+        ));
+    } else {
+        logger::log_info(&format!(
+            "[Claude Command] 刷新完成: account_id={}, email={}, elapsed={}ms",
+            account.id,
+            account.email,
+            started_at.elapsed().as_millis()
+        ));
+    }
     Ok(account)
 }
 
@@ -661,7 +652,10 @@ pub async fn refresh_all_claude_quotas(app: AppHandle) -> Result<i32, String> {
     let started_at = Instant::now();
     logger::log_info("[Claude Command] 批量刷新开始");
     let results = claude_account::refresh_all_quotas().await?;
-    let success_count = results.iter().filter(|(_, item)| item.is_ok()).count();
+    let success_count = results
+        .iter()
+        .filter(|(_, item)| item.as_ref().is_ok_and(|account| account.quota_error.is_none()))
+        .count();
     let failed_count = results.len().saturating_sub(success_count);
     let _ = crate::modules::tray::update_tray_menu(&app);
     logger::log_info(&format!(
@@ -788,7 +782,17 @@ pub fn claude_launch_cli(
 }
 
 #[tauri::command]
-pub fn switch_claude_account(app: AppHandle, account_id: String) -> Result<String, String> {
+pub async fn switch_claude_account(app: AppHandle, account_id: String) -> Result<String, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || switch_claude_account_impl(account_id))
+        .await
+        .map_err(|error| error.to_string())?;
+    if result.is_ok() {
+        let _ = crate::modules::tray::update_tray_menu(&app);
+    }
+    result
+}
+
+fn switch_claude_account_impl(account_id: String) -> Result<String, String> {
     let started_at = Instant::now();
     logger::log_info(&format!(
         "[Claude Switch] 开始切换账号: account_id={}",
@@ -797,7 +801,25 @@ pub fn switch_claude_account(app: AppHandle, account_id: String) -> Result<Strin
 
     let account = claude_account::load_account(&account_id)
         .ok_or_else(|| format!("Claude account not found: {}", account_id))?;
-    claude_account::inject_to_claude(&account_id)?;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let _desktop_switch = if matches!(
+        account.auth_mode,
+        ClaudeAuthMode::DesktopOAuth | ClaudeAuthMode::DesktopGateway
+    ) {
+        // Keep the live profile, outgoing backup and active account update
+        // within one switch.
+        Some(claude_account::CLAUDE_DESKTOP_SWITCH_LOCK
+            .lock()
+            .map_err(|_| "无法获取 Claude Desktop 切换锁")?)
+    } else {
+        None
+    };
+    let sync_warning = claude_account::inject_to_claude(&account_id)?;
+    crate::modules::provider_current_state::record_switch_time(
+        "Claude",
+        &account_id,
+        claude_account::touch_last_used,
+    );
     let current_platform = if matches!(
         account.auth_mode,
         ClaudeAuthMode::DesktopOAuth | ClaudeAuthMode::DesktopGateway
@@ -810,7 +832,6 @@ pub fn switch_claude_account(app: AppHandle, account_id: String) -> Result<Strin
         current_platform,
         Some(account_id.as_str()),
     )?;
-    let _ = crate::modules::tray::update_tray_menu(&app);
 
     logger::log_info(&format!(
         "[Claude Switch] 切号成功: account_id={}, email={}, elapsed={}ms",
@@ -826,5 +847,8 @@ pub fn switch_claude_account(app: AppHandle, account_id: String) -> Result<Strin
         ClaudeAuthMode::ApiKey => format!("Claude Code API Key 已应用: {}", account.email),
         _ => format!("切换完成: {}", account.email),
     };
-    Ok(message)
+    Ok(match sync_warning {
+        Some(warning) => format!("{message}（{warning}）"),
+        None => message,
+    })
 }

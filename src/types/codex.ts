@@ -1,5 +1,9 @@
+import { isOpenAIOfficialUsageAccount } from "../utils/openaiOfficialUsage";
+import getAntigravityTierBadge from "../utils/antigravityTier.mjs";
+import { getCodebuddySuiteSnapshotPlanBadge } from "../presentation/codebuddyPlanBadge";
+
 export type CodexApiProviderMode = "openai_builtin" | "custom";
-export type CodexProviderWireApi = "responses" | "chat_completions";
+export type CodexProviderWireApi = "responses" | "chat_completions" | "anthropic";
 
 export interface CodexApiModelMapping {
   client_model: string;
@@ -12,6 +16,7 @@ export interface CodexExperimentalModelDefinition {
   /** undefined follows the official model reasoning levels; otherwise custom multi-select. */
   reasoning_efforts?: CodexReasoningEffort[];
   default_reasoning_effort?: CodexReasoningEffort;
+  ultra_reasoning_effort?: CodexReasoningEffort;
   /** Omitted values follow the model catalog metadata. */
   context_window?: number;
   auto_compact_token_limit?: number;
@@ -73,7 +78,7 @@ export interface CodexQuickConfig {
   context_management_experimental_mode: boolean;
 }
 
-export type CodexAppSpeed = "standard" | "fast";
+export type CodexAppSpeed = "standard" | "fast" | "ultrafast";
 export type CodexFingerprintMode = "off" | "device" | "session" | "full";
 
 export interface CodexAppSpeedConfig {
@@ -100,9 +105,12 @@ export interface CodexAccount {
   api_model_mappings?: CodexApiModelMapping[];
   api_sync_model_catalog_to_codex?: boolean;
   api_wire_api?: CodexProviderWireApi | null;
+  api_auth_scheme?: "x-api-key" | "bearer" | null;
   api_supports_websockets?: boolean;
+  api_responses_tools?: "auto" | "search" | "code_mode_only";
   api_supports_vision?: boolean;
   api_model_vision_support?: Record<string, boolean>;
+  api_model_audio_support?: Record<string, boolean>;
   api_vision_routing_model?: string | null;
   api_instance_access_mode?: "gateway" | "direct" | "cdp" | string | null;
   api_startup_model?: string | null;
@@ -110,10 +118,19 @@ export interface CodexAccount {
   api_image_generation_account_ids?: string[] | null;
   api_image_generation_account_models?: Record<string, string> | null;
   bound_oauth_account_id?: string | null;
+  /** Linked provider account reference only; never contains the source credentials. */
+  api_credential_kind?: string | null;
+  api_credential_ref?: string | null;
   /** Grok 供应商账号绑定的 Grok 平台账号 ID：上游凭据来自该 Grok 账号（OAuth）。 */
   upstream_grok_account_id?: string | null;
   user_id?: string;
   plan_type?: string;
+  /** View-only subscription badge copied from an explicitly linked source. Never credentials or quota. */
+  service_source_plan_badge?: CodexPlanBadgePresentation;
+  /** Display-only source status for API pool health, never used for routing. */
+  service_source_issue?: "auth" | "quota" | "unavailable" | "unconfirmed";
+  /** Backend-owned historical service attribution; display only, never route authorization. */
+  api_service_source_account_id?: string;
   subscription_active_until?: string;
   subscription_query_last_attempt_at?: number;
   subscription_query_last_success_at?: number;
@@ -126,12 +143,14 @@ export interface CodexAccount {
   account_name?: string;
   account_structure?: string;
   account_note?: string;
+  auto_switch_thresholds?: [number, number];
   /** 账号级出口代理；留空时使用现有全局/API 服务代理。 */
   egress_proxy_url?: string | null;
   /** Explicit direct mode; absent on older accounts means follow existing defaults. */
   egress_proxy_disabled?: boolean;
+  egress_proxy_client_defaults?: boolean;
   /** Backend-provided safe proxy metadata; never contains credentials. */
-  egress_proxy?: { protocol: string; server?: string; port?: number; name?: string; sourceName?: string; sourceId?: string; itemId?: string; groupId?: string | null; selectedName?: string | null } | null;
+  egress_proxy?: { protocol: string; server?: string; port?: number; name?: string; sourceName?: string; sourceId?: string; itemId?: string; groupId?: string | null; selectedName?: string | null; selections?: Record<string, string>; hasAuth?: boolean } | null;
   /** Legacy import/export metadata; no longer changes outgoing requests. */
   codex_fingerprint_mode?: CodexFingerprintMode;
   /** Legacy backup metadata; no longer restricts clients or reaches the sidecar. */
@@ -150,11 +169,6 @@ export interface CodexAccount {
   authorization_status?: string | null;
   requires_reauth?: boolean;
   reauth_reason?: string;
-  client_auth_status?: "available" | "login_required" | "unknown" | string | null;
-  last_client_auth_observed_at?: number | null;
-  last_client_login_redirect_at?: number | null;
-  last_client_launch_at?: number | null;
-  last_client_auth_instance_id?: string | null;
   quota?: CodexQuota;
   team_quota_history?: {
     user_id: string;
@@ -169,9 +183,11 @@ export interface CodexAccount {
   tags?: string[];
   created_at: number;
   last_used: number;
+  last_switched_at?: number | null;
 }
 
 export interface CodexAccountNoteUpdate {
+  switchThresholds?: "global" | { custom: [number, number] };
   note?: string;
   twoFactorSecret?: string;
   accountPassword?: string;
@@ -297,6 +313,15 @@ export interface CodexResetCreditsSnapshot {
   next_expires_at?: number;
 }
 
+export interface CodexResetCreditConfirmation {
+  snapshot: CodexResetCreditsSnapshot | null;
+  credit_ids: string[];
+  retry: boolean;
+  confirmed_card: { expires_at: number | null } | null;
+}
+
+export type CodexResetRedemptionOutcome = 'redeemed' | 'creditUnavailable' | 'selectionChanged' | 'receiptMismatch';
+
 const COCKPIT_API_BASE_URL = "https://chongcodex.cn/v1";
 
 function normalizeCodexApiBaseUrlForMatch(rawValue?: string | null): string {
@@ -394,9 +419,11 @@ export interface CodexSessionVisibilityRepairItem {
   metadataRebuildFailed: boolean;
   backupDir?: string | null;
   running: boolean;
+  historyProjectionCount?: number;
 }
 
-export type CodexSessionVisibilityRepairMode = 'quick' | 'deep';
+export type CodexSessionVisibilityRepairMode = 'quick' | 'deep' | 'history' | 'projects';
+export type CodexAutomaticSessionRepair = 'off' | 'index_only' | 'quick';
 export type CodexSessionVisibilityAutoRepairMode =
   | 'legacy_before_4eb75d96'
   | 'legacy_4eb75d96'
@@ -450,6 +477,7 @@ export interface CodexSessionVisibilityRepairProgress {
 }
 
 export interface CodexSessionVisibilityRepairSummary {
+  historyRepairWarning?: string | null;
   instanceCount: number;
   mutatedInstanceCount: number;
   changedRolloutFileCount: number;
@@ -464,6 +492,17 @@ export interface CodexSessionVisibilityRepairSummary {
   encryptedContentWarning?: string | null;
   skippedSqliteFileCount: number;
   metadataRebuildFailedCount: number;
+  historyProjectionCount?: number;
+  localProjectRecoveryDeferred?: boolean;
+  localProjectRecoveryDeferredMessage?: string;
+  localProjectRecovery?: {
+    projects: number;
+    assignments: number;
+    threadRows: number;
+    catalogRows: number;
+    skippedProjects: number;
+    ambiguousThreads: number;
+  };
   items: CodexSessionVisibilityRepairItem[];
   backupDirs: string[];
   message: string;
@@ -529,13 +568,48 @@ export interface CodexSessionUsageQuery {
   fromTimestamp?: number | null;
   toTimestamp?: number | null;
   instanceId?: string | null;
+  model?: string;
+  projectKey?: string;
+  sessionId?: string;
+  includeProjects?: boolean;
+}
+
+export interface CodexSessionUsageCursor {
+  timestamp: number;
+  requestId: string;
+}
+
+export interface CodexSessionUsageRequest extends CodexSessionUsageCursor {
+  instanceId: string;
+  instanceName: string;
+  sessionId: string;
+  sessionTitle: string;
+  projectPath: string;
+  model: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number | null;
+  firstResponseMs?: number | null;
+  outputGenerationMs?: number | null;
+  tokensPerSecond?: number | null;
+}
+
+export interface CodexSessionUsagePage {
+  rows: CodexSessionUsageRequest[];
+  nextCursor: CodexSessionUsageCursor | null;
 }
 
 export interface CodexSessionUsageReport {
   totals: CodexSessionUsageTotals;
   byModel: CodexSessionUsageBreakdownRow[];
   byInstance: CodexSessionUsageBreakdownRow[];
+  byProject: CodexSessionUsageBreakdownRow[];
+  projectsPending: boolean;
+  modelOptions: CodexSessionUsageInstanceOption[];
+  projectOptions: CodexSessionUsageInstanceOption[];
   byDay: CodexSessionUsageBreakdownRow[];
+  byHour?: CodexSessionUsageBreakdownRow[];
   instances: CodexSessionUsageInstanceOption[];
   fromTimestamp?: number | null;
   toTimestamp?: number | null;
@@ -637,6 +711,7 @@ export interface CodexSessionExportPreview {
   missingSessionCount: number;
   totalSizeBytes: number;
   items: CodexSessionExportPreviewItem[];
+  unavailable?: Array<{ sessionId: string; title: string; reason: string }>;
 }
 
 export type CodexSessionImportPreviewStatus =
@@ -859,6 +934,27 @@ function normalizeCodeReviewWindow(
   };
 }
 
+export function getCodexSkydiveUsage(account?: CodexAccount | null) {
+  if (!account || isCodexApiKeyAccount(account) || isCodexAgentIdentityAccount(account)
+    || isCodexWebSessionAccount(account) || isCodexPendingOAuthAccount(account)) return null;
+
+  const raw = toJsonRecord(account.quota?.raw_data);
+  const skydive = toJsonRecord(raw?.cockpit_skydive);
+  const usage = toJsonRecord(skydive?.usage);
+  const percent = usage?.remaining_percent;
+  if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > 100) {
+    return null;
+  }
+  const reset = usage?.reset_at;
+  return {
+    percent,
+    trial: usage?.is_trial === true,
+    resetAt: usage?.will_reset !== false && typeof reset === "number" && reset > 0
+      && Number.isFinite(new Date(reset * 1000).getTime()) ? reset : undefined,
+    checkedAt: typeof skydive?.checked_at === "number" ? skydive.checked_at : undefined,
+  };
+}
+
 export function getCodexCodeReviewQuotaMetric(
   quota: CodexQuota | undefined,
 ): CodexCodeReviewQuotaMetric | null {
@@ -1031,6 +1127,19 @@ export function isCodexApiKeyAccount(account: CodexAccount): boolean {
   return (account.auth_mode || "").trim().toLowerCase() === "apikey";
 }
 
+// Fixed account-type name requested by the product, like the existing API label.
+// This presentation category never changes the stored subscription or permissions.
+export const CODEX_OFFICIAL_API_LABEL = "官API";
+
+export function isCodexOfficialApiAccount(account: CodexAccount): boolean {
+  return isCodexApiKeyAccount(account) && isOpenAIOfficialUsageAccount(account);
+}
+
+/** A service reference to separate ChatGPT plan credentials, never a Codex login. */
+export function isCodexChatgptPlanAccount(account: CodexAccount): boolean {
+  return account.api_provider_id === "cockpit_chatgpt_plan";
+}
+
 export function isCodexPendingOAuthAccount(account?: CodexAccount | null): boolean {
   if (!account) return false;
   if ((account.authorization_status || "").trim().toLowerCase() === "pending") {
@@ -1038,6 +1147,7 @@ export function isCodexPendingOAuthAccount(account?: CodexAccount | null): boole
   }
   if (isCodexApiKeyAccount(account)) return false;
   if (isCodexAgentIdentityAccount(account)) return false;
+  if (isCodexAccountDisplayCache(account)) return false;
   const hasToken =
     Boolean((account.tokens?.access_token || "").trim()) ||
     Boolean((account.tokens?.refresh_token || "").trim()) ||
@@ -1049,6 +1159,12 @@ export function isCodexPendingOAuthAccount(account?: CodexAccount | null): boole
     Boolean((account.phone_number || "").trim()) ||
     Boolean((account.mail_url || "").trim());
   return !hasToken && hasSavedNote;
+}
+
+export const CODEX_ACCOUNT_DISPLAY_CACHE = Symbol('Codex account display cache');
+
+export function isCodexAccountDisplayCache(account: CodexAccount): boolean {
+  return CODEX_ACCOUNT_DISPLAY_CACHE in account;
 }
 
 export function isCodexNewApiAccount(account: CodexAccount): boolean {
@@ -1064,12 +1180,13 @@ export function isCodexNewApiAccount(account: CodexAccount): boolean {
   );
 }
 
+/** Historical name: covers API-key protocols that require the local bridge. */
 export function isCodexChatCompletionsApiKeyAccount(
   account: CodexAccount,
 ): boolean {
   return (
     isCodexApiKeyAccount(account) &&
-    (account.api_wire_api || "").trim().toLowerCase() === "chat_completions"
+    ["chat_completions", "anthropic"].includes((account.api_wire_api || "").trim().toLowerCase())
   );
 }
 
@@ -1101,6 +1218,7 @@ function normalizeCodexPlanKey(planType?: string): string {
 }
 
 function getCodexEffectivePlanKey(account: CodexAccount): string {
+  if (isCodexChatgptPlanAccount(account)) return "chatgpt_plan";
   const planKey = normalizeCodexPlanKey(account.plan_type);
   if (
     planKey === "free" ||
@@ -1166,7 +1284,9 @@ function normalizeCodexProTier(value?: string): 100 | 200 | 500 | undefined {
   return undefined;
 }
 
-function getCodexProTier(account: CodexAccount): 100 | 200 | 500 {
+type CodexPlanSource = Pick<CodexAccount, 'plan_type' | 'auth_file_plan_type' | 'quota'>;
+
+function getCodexProTier(account: CodexPlanSource): 100 | 200 | 500 {
   const planTier = normalizeCodexProTier(account.plan_type);
   if (planTier === 100 || planTier === 500) return planTier;
 
@@ -1181,42 +1301,15 @@ function getCodexProTier(account: CodexAccount): 100 | 200 | 500 {
   return legacyTier === 100 ? 100 : 200;
 }
 
-function getCodexPlanBadgeLabel(account: CodexAccount): string {
-  if (isCodexNewApiAccount(account)) {
-    return account.plan_type?.trim() || "Cockpit Api";
-  }
-  if (isCodexApiKeyAccount(account)) {
-    return "API";
-  }
-  const effectivePlanKey = getCodexEffectivePlanKey(account);
-  const baseLabel = getCodexPlanDisplayName(effectivePlanKey);
-  if (effectivePlanKey !== "pro") {
-    return baseLabel;
-  }
-
-  return `${baseLabel} ${getCodexProTier(account)}`;
-}
-
-function getCodexPlanBadgeClass(account: CodexAccount): string {
-  if (isCodexNewApiAccount(account)) {
-    return "api-key new-api-exclusive";
-  }
-  const baseClass = getCodexEffectivePlanKey(account);
-  if (baseClass === "plus") {
-    return "plus codex-plus";
-  }
-  if (baseClass !== "pro") {
-    return baseClass;
-  }
-
-  const proTier = getCodexProTier(account);
-  if (proTier === 100) {
-    return "pro codex-pro-lite";
-  }
-  if (proTier === 500) {
-    return "pro codex-pro-500";
-  }
-  return "pro codex-pro-max";
+export function getCodexSubscriptionBadge(
+  source: CodexPlanSource,
+  key = normalizeCodexPlanKey(source.plan_type),
+): CodexPlanBadgePresentation {
+  const label = getCodexPlanDisplayName(key);
+  if (key !== "pro") return { label, className: key === "plus" ? "plus codex-plus" : key };
+  const tier = getCodexProTier(source);
+  const variant = tier === 100 ? "lite" : tier === 500 ? "500" : "max";
+  return { label: `${label} ${tier}`, className: `pro codex-pro-${variant}` };
 }
 
 export interface CodexPlanBadgePresentation {
@@ -1224,18 +1317,48 @@ export interface CodexPlanBadgePresentation {
   className: string;
 }
 
+function hasAntigravityPlan(account: CodexAccount): boolean {
+  return account.api_credential_kind === 'antigravity_acp' || account.api_credential_kind === 'antigravity_oauth';
+}
+
+// ID-only snapshots use the format generated by AcpLaunchPlatform::account_id.
+export function codexSnapshotPlanPlatform(id?: string) {
+  const match = id?.match(/^codex_(antigravity|workbuddy)_[a-f0-9]{32}$/);
+  return match?.[1] === 'antigravity' ? 'antigravity' : match ? 'workbuddy' : 'codex';
+}
+
 export function getCodexPlanBadgePresentation(
   account: CodexAccount,
   options?: { preserveRawNonProLabel?: boolean },
 ): CodexPlanBadgePresentation {
-  // Plan labels stay text; appearance is handled by the existing capsule styles.
-  const label = options?.preserveRawNonProLabel && getCodexEffectivePlanKey(account) !== 'pro'
-    ? account.plan_type?.trim() || account.auth_file_plan_type?.trim() || getCodexPlanBadgeLabel(account)
-    : getCodexPlanBadgeLabel(account);
-  return {
-    label,
-    className: getCodexPlanBadgeClass(account),
-  };
+  const official = isCodexChatgptPlanAccount(account);
+  const workbuddy = account.api_credential_kind === 'workbuddy_acp';
+  if (account.service_source_plan_badge && (official || workbuddy || hasAntigravityPlan(account) || account.upstream_grok_account_id)) {
+    return { ...account.service_source_plan_badge };
+  }
+  if (hasAntigravityPlan(account)) {
+    const { label, className } = getAntigravityTierBadge({ subscription_tier: account.plan_type });
+    return { label, className };
+  }
+  if (workbuddy) return getCodebuddySuiteSnapshotPlanBadge('workbuddy', account.plan_type);
+  if (isCodexOfficialApiAccount(account)) return { label: CODEX_OFFICIAL_API_LABEL, className: "api-key codex-official-api" };
+
+  const raw = account.plan_type?.trim();
+  const key = official ? normalizeCodexPlanKey(raw) : getCodexEffectivePlanKey(account);
+  const badge = getCodexSubscriptionBadge(account, key);
+  if (official) {
+    badge.label = raw || "ChatGPT";
+    if (!raw) badge.className = "api-key chatgpt-plan";
+  } else if (isCodexNewApiAccount(account)) {
+    badge.label = raw || "Cockpit Api";
+    badge.className = "api-key new-api-exclusive";
+  } else if (isCodexApiKeyAccount(account)) {
+    badge.label = "API";
+  }
+  if (options?.preserveRawNonProLabel && key !== 'pro') {
+    badge.label = raw || account.auth_file_plan_type?.trim() || badge.label;
+  }
+  return badge;
 }
 
 export function getCodexPlanBadgePresentationWithStyle(
@@ -1253,7 +1376,12 @@ export function getCodexPlanBadgePresentationWithStyle(
 }
 
 export function getCodexPlanFilterKey(account: CodexAccount): string {
+  if (isCodexChatgptPlanAccount(account)) return "CHATGPT_PLAN";
   if (isCodexPendingOAuthAccount(account)) return "PENDING";
+  if (hasAntigravityPlan(account) || account.api_credential_kind === 'workbuddy_acp') {
+    return getCodexPlanBadgePresentation(account).label.toUpperCase();
+  }
+  if (isCodexOfficialApiAccount(account)) return CODEX_OFFICIAL_API_LABEL;
   return getCodexEffectivePlanKey(account).toUpperCase();
 }
 
@@ -1436,7 +1564,15 @@ export function getCodexSubscriptionPresentationForAccount(
   t: Translate,
 ): CodexSubscriptionPresentation {
   const base = getCodexSubscriptionPresentation(account.subscription_active_until, t);
-  if (base.bucket !== "missing") return base;
+  if (base.bucket !== "missing") {
+    if (!account.subscription_query_last_error) return base;
+    return {
+      ...base,
+      tone: "missing",
+      valueText: t("codex.subscription.expiryUnconfirmed"),
+      titleText: t("codex.subscription.titleWithUnconfirmedDate", { date: base.detailText }),
+    };
+  }
 
   if (!isCodexAccessTokenOnlySubscriptionLimited(account)) return base;
 
@@ -1607,10 +1743,11 @@ export function getCodexQuotaWindows(
 export function formatCodexResetTime(
   resetTime: number | undefined,
   t: Translate,
+  nowMs: number = Date.now(),
 ): string {
   if (!resetTime) return "";
 
-  const now = Math.floor(Date.now() / 1000);
+  const now = Math.floor(nowMs / 1000);
   const diff = resetTime - now;
 
   if (diff <= 0) return t("common.shared.quota.resetDone");

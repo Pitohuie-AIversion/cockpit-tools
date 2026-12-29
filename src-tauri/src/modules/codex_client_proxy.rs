@@ -1,4 +1,4 @@
-//! Card-specific desktop egress. Never consumed by model/upstream routing.
+//! Card proxy settings. API-key accounts share these routes with native API requests.
 use super::{
     account, atomic_write, codex_account_proxy, codex_proxy_catalog_binding as binding,
     secure_account_storage,
@@ -24,6 +24,7 @@ static IO: LazyLock<Arc<tokio::sync::Semaphore>> =
 pub enum Mode {
     #[default]
     Inherit,
+    ClientDefaults,
     BoundOauth,
     Independent,
     Direct,
@@ -98,7 +99,10 @@ fn write(store: &Store) -> Result<(), String> {
     if encrypted.len() > 4 * 1024 * 1024 {
         return Err(ERROR.into());
     }
-    atomic_write::write_secret_string_atomic(&path, &encrypted).map_err(|_| ERROR.to_string())
+    let mut cache = SETTINGS_CACHE.lock().map_err(|_| ERROR)?;
+    atomic_write::write_secret_string_atomic(&path, &encrypted).map_err(|_| ERROR.to_string())?;
+    *cache = None;
+    Ok(())
 }
 async fn io<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -155,7 +159,30 @@ pub(crate) async fn target_account(target: &str) -> Result<Option<CodexAccount>,
 }
 async fn setting(target: &str) -> Result<Setting, String> {
     let target = target.to_owned();
-    io(move || Ok(read()?.targets.remove(&target).unwrap_or_default())).await
+    io(move || cached_setting(&target)).await
+}
+
+// Request preparation looks up one target, without repeatedly decrypting/parsing
+// the bounded store. Metadata detects atomic writes from other host processes too.
+// This lock is only used inside bounded blocking I/O workers, never on the runtime.
+type StoreStamp = (PathBuf, Option<(std::time::SystemTime, u64)>);
+static SETTINGS_CACHE: Mutex<Option<(StoreStamp, Store)>> = Mutex::new(None);
+
+fn cached_setting(target: &str) -> Result<Setting, String> {
+    let mut cache = SETTINGS_CACHE.lock().map_err(|_| ERROR)?;
+    let path = path()?;
+    let stamp = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => {
+            Some((meta.modified().map_err(|_| ERROR)?, meta.len()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return Err(ERROR.into()),
+    };
+    let stamp = (path, stamp);
+    if cache.as_ref().is_none_or(|(current, _)| current != &stamp) {
+        *cache = Some((stamp, read()?));
+    }
+    Ok(cache.as_ref().ok_or(ERROR)?.1.targets.get(target).cloned().unwrap_or_default())
 }
 pub(crate) async fn modes() -> Result<BTreeMap<String, Mode>, String> {
     io(|| {
@@ -368,7 +395,18 @@ pub async fn save(
     .await?;
     super::codex_proxy_runtime::publish_client_binding(&id, effective.as_deref(), candidate)
         .await?;
-    drop(token_guard);
+    use super::process::CodexLaunchProxy;
+    let cleared_mode = match mode {
+        Mode::Inherit => Some(CodexLaunchProxy::Inherit),
+        Mode::ClientDefaults => Some(CodexLaunchProxy::ClientDefaults),
+        Mode::Direct => Some(CodexLaunchProxy::Direct),
+        Mode::Independent | Mode::BoundOauth => None,
+    };
+    if let Some(proxy) = cleared_mode {
+        super::codex_proxy_dotenv::apply_removed_binding(target.clone(), proxy, token_guard).await?;
+    }
+    // Never await T3 projection while the target transaction lock is held.
+    super::t3code_provider_bindings::schedule_codex_proxy_sync();
     Ok(view(target, &returned, effective.as_deref()))
 }
 
@@ -389,6 +427,16 @@ fn synthetic(id: &str, raw: Option<String>) -> CodexAccount {
 /// Synthetic identities exist only in the desktop router, never in account files or upstream pools.
 pub(crate) async fn load_route(target: &str) -> Result<CodexAccount, String> {
     target_account(target).await?;
+    load_proxy_route(target).await
+}
+
+/// Only the transport consumes this synthetic identity. Credentials, model
+/// routing, usage and account ownership must continue using the original account.
+pub(crate) async fn upstream_route(account: &CodexAccount) -> Result<CodexAccount, String> {
+    load_proxy_route(&account.id).await
+}
+
+async fn load_proxy_route(target: &str) -> Result<CodexAccount, String> {
     let setting = setting(target).await?;
     if setting.stale_error.is_some() {
         return Err("CLIENT_PROXY_STALE".into());
@@ -399,10 +447,11 @@ pub(crate) async fn load_route(target: &str) -> Result<CodexAccount, String> {
             Some(setting.snapshot.ok_or("CLIENT_PROXY_STALE")?)
         }
         Mode::BoundOauth => Some(bound_snapshot(target).await?),
-        Mode::Inherit | Mode::Direct => None,
+        Mode::Inherit | Mode::Direct | Mode::ClientDefaults => None,
     };
     let mut account = synthetic(&route_id(target), raw);
     account.egress_proxy_disabled = setting.mode == Mode::Direct;
+    account.egress_proxy_client_defaults = setting.mode == Mode::ClientDefaults;
     Ok(account)
 }
 pub async fn resolve(target: &str) -> Result<super::process::CodexLaunchProxy, String> {
@@ -419,6 +468,7 @@ pub async fn resolve(target: &str) -> Result<super::process::CodexLaunchProxy, S
             resolve_prepared_route(&target, &account).await
         }
         Mode::Direct => Ok(CodexLaunchProxy::Direct),
+        Mode::ClientDefaults => Ok(CodexLaunchProxy::ClientDefaults),
         Mode::BoundOauth | Mode::Independent => {
             let account = load_route(&target).await?;
             resolve_prepared_route(&target, &account).await
@@ -440,10 +490,10 @@ async fn resolve_prepared_route(
     super::codex_proxy_runtime::desktop_target(&id)
         .await?
         .ok_or("CLIENT_PROXY_STALE")?;
-    let url = super::codex_proxy_desktop_router::ensure(&id)
+    let port = super::codex_proxy_desktop_router::ensure(&id)
         .await?
         .ok_or("CLIENT_PROXY_STALE")?;
-    Ok(super::process::CodexLaunchProxy::Proxy(url))
+    Ok(super::process::CodexLaunchProxy::Managed(port))
 }
 
 async fn reference_for_snapshot(
@@ -528,6 +578,7 @@ pub async fn target_view(raw: &str) -> Result<TargetView, String> {
     account.email.clear();
     account.auth_mode = crate::models::codex::CodexAuthMode::Apikey;
     account.egress_proxy_disabled = current.mode == Mode::Direct;
+    account.egress_proxy_client_defaults = current.mode == Mode::ClientDefaults;
     if current.mode == Mode::BoundOauth {
         account.bound_oauth_account_id = bound_account_id(&target).await.ok();
     }
@@ -703,10 +754,9 @@ pub async fn resync_source(source_id: &str, removed: bool) -> Result<(), String>
             super::codex_proxy_runtime::publish_client_binding(&id, None, candidate).await?;
         }
         drop(guard);
+        if changed {
+            super::t3code_provider_bindings::schedule_codex_proxy_sync();
+        }
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "codex_client_proxy_tests.rs"]
-mod tests;

@@ -1,70 +1,132 @@
 import type { TFunction } from 'i18next';
 import type { AgQuotaDisplayItem } from '../presentation/platformAccountPresentation';
 import { formatResetTimeDisplay, getQuotaClass } from '../utils/account';
+import { useStaticCountdownNow } from '../hooks/useStaticCountdownNow';
+import { parseStaticCountdownTargetMs } from '../utils/staticCountdownClock';
 
 interface Props {
   items: AgQuotaDisplayItem[];
+  modelItems?: AgQuotaDisplayItem[];
   isList?: boolean;
   isNeedsReauth?: boolean;
+  nowMs?: number;
+  quotaUnsupported?: boolean;
   t: TFunction;
 }
 
-export function AntigravityQuotaSection({ items, isList = false, isNeedsReauth = false, t }: Props) {
-  if (items.length === 0) {
+const BUCKET_FAMILIES = [
+  { name: 'Gemini', short: 'gemini:5h', weekly: 'gemini:weekly' },
+  { name: 'Claude', short: 'claude:5h', weekly: 'claude:weekly' },
+];
+
+const BUCKET_KEYS = new Set(BUCKET_FAMILIES.flatMap(({ short, weekly }) => [short, weekly]));
+
+function compactResetText(fullReset: string): string {
+  const idx = fullReset.indexOf(' (');
+  return idx > 0 ? fullReset.slice(0, idx) : fullReset;
+}
+
+export function AntigravityQuotaSection({
+  items,
+  modelItems = [],
+  isList = false,
+  isNeedsReauth = false,
+  nowMs,
+  quotaUnsupported = false,
+  t,
+}: Props) {
+  const fallbackTargets = nowMs == null
+    ? [...items, ...modelItems].map((item) => parseStaticCountdownTargetMs(item.resetTime))
+    : [];
+  const fallbackNowMs = useStaticCountdownNow(fallbackTargets);
+  const effectiveNowMs = nowMs ?? fallbackNowMs;
+  if (items.length === 0 && modelItems.length === 0) {
     return (
-      <div className="quota-empty" style={{ gridColumn: '1 / -1', textAlign: 'center' }}>
-        {t('overview.noQuotaData')}
+      <div
+        className={`quota-empty${quotaUnsupported ? ' quota-unsupported' : ''}`}
+        style={{ gridColumn: '1 / -1', textAlign: 'center' }}
+      >
+        {quotaUnsupported ? t('accounts.agyQuota.unsupported') : t('overview.noQuotaData')}
       </div>
     );
   }
 
-  const renderBar = (key: string, label: string, item?: AgQuotaDisplayItem) => {
-    const percentage = item?.percentage;
-    const quotaClass = percentage == null ? '' : getQuotaClass(percentage);
-    const resetLabel = item?.resetTime ? formatResetTimeDisplay(item.resetTime, t) : '';
+  const renderCell = (
+    key: string,
+    label: string,
+    item?: AgQuotaDisplayItem,
+    { fullWidth, title = label }: { fullWidth?: boolean; title?: string } = {},
+  ) => {
+    const blockedReason = item?.blockedByWeekly ? t('common.shared.quota.weeklyLimitReached') : '';
+    const percentage = item?.blockedByWeekly ? undefined : item?.percentage;
+    const quotaClass = percentage == null ? 'neutral' : getQuotaClass(percentage);
+    const fullReset = blockedReason || (item?.resetTime ? formatResetTimeDisplay(item.resetTime, t, effectiveNowMs) : '');
+    const shortReset = blockedReason || (fullReset ? compactResetText(fullReset) : '');
+
     return (
-      <div key={key} className={isList ? 'quota-item' : 'quota-compact-item'}>
-        <div className={isList ? 'quota-header' : 'quota-compact-header'}>
+      <div
+        key={key}
+        className={`ag-quota-cell ${quotaClass}${fullWidth ? ' ag-quota-cell--full' : ''}`}
+      >
+        <span className="ag-quota-cell-label" title={title}>
+          {label}
+        </span>
+        <div className="ag-quota-cell-meter">
+          <div className="ag-quota-bar-track" aria-hidden="true">
+            {percentage != null && (
+              <div
+                className={`ag-quota-bar-fill ${quotaClass}`}
+                style={{ width: `${Math.max(0, Math.min(100, percentage))}%` }}
+              />
+            )}
+          </div>
           <span
-            className={isList ? 'quota-name' : 'model-label'}
-            title={label}
-            style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-          >
-            {label}
-          </span>
-          <span
-            className={`${isList ? 'quota-value' : 'model-pct'} ${quotaClass}`}
-            title={percentage == null ? t('overview.noQuotaData') : undefined}
-            style={{ flexShrink: 0, marginLeft: 4 }}
+            className={`ag-quota-cell-pct ${quotaClass}`}
+            title={blockedReason || (percentage == null ? t('overview.noQuotaData') : undefined)}
           >
             {percentage == null ? '—' : `${percentage}%`}
           </span>
         </div>
-        <div className={isList ? 'quota-progress-track' : 'quota-compact-bar-track'}>
-          {percentage != null && (
-            <div
-              className={`${isList ? 'quota-progress-bar' : 'quota-compact-bar'} ${quotaClass}`}
-              style={{ width: `${percentage}%` }}
-            />
+        <div className="ag-quota-cell-footer">
+          {shortReset && (
+            <span className="ag-quota-cell-reset" title={fullReset}>
+              {shortReset}
+            </span>
           )}
         </div>
-        {(isList || resetLabel) && (
-          <div className={isList ? 'quota-footer' : undefined}>
-            <span
-              className={isList ? 'quota-reset' : 'quota-compact-reset'}
-              title={resetLabel || undefined}
-            >
-              {resetLabel || '\u00A0'}
-            </span>
-          </div>
-        )}
       </div>
     );
   };
 
-  const bucketKeys = new Set(['claude:5h', 'claude:weekly', 'gemini:5h', 'gemini:weekly']);
-  const hasBuckets = items.some((item) => bucketKeys.has(item.key));
-  const hasAny5h = items.some((item) => item.key.endsWith(':5h'));
+  const hasShortWindow = items.some((item) => item.key.endsWith(':5h'));
+  const families = BUCKET_FAMILIES.filter(({ short, weekly }) =>
+    items.some((item) => item.key === short || item.key === weekly),
+  );
+  const extraItems = items.filter((item) => !BUCKET_KEYS.has(item.key));
+  const totalCells = families.length * (hasShortWindow ? 2 : 1) + extraItems.length;
+  const weeklyLabel = t('common.quota.weeklyWindow', 'Weekly');
+
+  // Keep each pair together in cards. Table cells and weekly-only plans stand alone.
+  const bucketRows = families.map(({ name, short, weekly }) => {
+    const shortItem = items.find((item) => item.key === short);
+    const weeklyItem = items.find((item) => item.key === weekly);
+    const shortTitle = `${name} · 5h`;
+    const weeklyTitle = `${name} · ${weeklyLabel}`;
+    if (!hasShortWindow) {
+      return renderCell(weekly, weeklyTitle, weeklyItem, { fullWidth: totalCells === 1 });
+    }
+    if (isList) {
+      return [renderCell(short, shortTitle, shortItem), renderCell(weekly, weeklyTitle, weeklyItem)];
+    }
+    return (
+      <div key={name} className="ag-quota-family" role="group" aria-label={name}>
+        <span className="ag-quota-family-name" data-family={name} aria-hidden="true">{name}</span>
+        {renderCell(short, '5h', shortItem, { title: shortTitle })}
+        {renderCell(weekly, weeklyLabel, weeklyItem, { title: weeklyTitle })}
+      </div>
+    );
+  });
+
   return (
     <>
       {items.some((item) => item.stale) && (
@@ -80,22 +142,27 @@ export function AntigravityQuotaSection({ items, isList = false, isNeedsReauth =
             : t('common.shared.quota.cachedRefreshFailed')}
         </div>
       )}
-      {hasBuckets && ['claude', 'gemini'].map((family) => (
-        <div key={family} className="quota-column">
-          <div className="quota-column-title">{family === 'claude' ? 'Claude' : 'Gemini'}</div>
-          {hasAny5h && renderBar(`${family}:5h`, '5h', items.find((item) => item.key === `${family}:5h`))}
-          {renderBar(
-            `${family}:weekly`,
-            'Weekly',
-            items.find((item) => item.key === `${family}:weekly`),
+      {items.length > 0 && (
+        <div className={`ag-quota-grid${isList ? ' ag-quota-grid--list' : ''}`}>
+          {bucketRows}
+          {extraItems.map((item, idx) =>
+            renderCell(
+              item.key,
+              item.label,
+              item,
+              { fullWidth: totalCells % 2 === 1 && idx === extraItems.length - 1 },
+            ),
           )}
         </div>
-      ))}
-      {items.filter((item) => !bucketKeys.has(item.key)).map((item) => (
-        <div key={item.key} className="quota-column">
-          {renderBar(item.key, item.label, item)}
-        </div>
-      ))}
+      )}
+      {modelItems.length > 0 && (
+        <details className="antigravity-model-quota-details">
+          <summary>{t('modals.quota.title')}</summary>
+          <div className="ag-quota-grid ag-quota-grid--list">
+            {modelItems.map((item) => renderCell(item.key, item.label, item))}
+          </div>
+        </details>
+      )}
     </>
   );
 }

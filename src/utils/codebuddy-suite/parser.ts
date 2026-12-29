@@ -4,7 +4,7 @@
  * 用于解析账号数据、配额信息等的通用工具函数
  */
 
-import { PACKAGE_CODE, RESOURCE_STATUS } from '../../types/codebuddy-suite.ts';
+import { PACKAGE_CODE, PRO_PACKAGE_CODES, RESOURCE_STATUS } from '../../types/codebuddy-suite.ts';
 import type { CodebuddySuiteAccountBase } from '../../types/codebuddy-suite.ts';
 
 /**
@@ -47,6 +47,8 @@ export function parseDateTimeToEpoch(value: unknown): number | null {
  * 解析周期配额总量
  */
 export function parseCycleTotal(a: Record<string, unknown>): number {
+  const slice = currentResourceSlice(a);
+  if (slice) return Math.max(0, parseNumeric(slice.SlicePeriodCapacitySizePrecise) ?? 0);
   return (
     parseNumeric(a.CycleCapacitySizePrecise) ?? parseNumeric(a.CycleCapacitySize) ?? parseNumeric(a.CapacitySizePrecise) ?? parseNumeric(a.CapacitySize) ?? 0
   );
@@ -56,9 +58,17 @@ export function parseCycleTotal(a: Record<string, unknown>): number {
  * 解析周期配额剩余量
  */
 export function parseCycleRemain(a: Record<string, unknown>): number {
+  const slice = currentResourceSlice(a);
+  if (slice) return Math.max(0, parseNumeric(slice.SlicePeriodCapacityRemainPrecise) ?? 0);
   return (
     parseNumeric(a.CycleCapacityRemainPrecise) ?? parseNumeric(a.CycleCapacityRemain) ?? parseNumeric(a.CapacityRemainPrecise) ?? parseNumeric(a.CapacityRemain) ?? 0
   );
+}
+
+// WorkBuddy 5.9 requests a single day; capacity type 4 uses that day's slice.
+export function currentResourceSlice(resource: Record<string, unknown>): Record<string, unknown> | null {
+  if (parseNumeric(resource.CapacityType) !== 4 || !Array.isArray(resource.SlicePeriodUsageDetails)) return null;
+  return asRecord(resource.SlicePeriodUsageDetails[0]);
 }
 
 /**
@@ -90,14 +100,14 @@ export function isTrialOrFreeMonPackage(a: Record<string, unknown>): boolean {
  * 检查是否为专业版包
  */
 export function isProPackage(a: Record<string, unknown>): boolean {
-  if (isTrialOrFreeMonPackage(a)) return false;
-  const code = typeof a.PackageCode === 'string' ? a.PackageCode : '';
-  return code === PACKAGE_CODE.proMon || code === PACKAGE_CODE.proMonPlus || code === PACKAGE_CODE.proYear || code === PACKAGE_CODE.youth || code === PACKAGE_CODE.advanced || code === PACKAGE_CODE.flagship;
+  return typeof a.PackageCode === 'string' && PRO_PACKAGE_CODES.has(a.PackageCode);
 }
 
 function normalizeCreditsResource(value: unknown): Record<string, unknown> | null {
   const resource = asRecord(value);
   if (!resource) return null;
+  // Paginated WorkBuddy resources already use the official Accounts schema.
+  if (typeof resource.PackageCode === 'string') return resource;
   const packageCode = resource.commodity_code ?? resource.commodityCode ?? resource.package_code ?? resource.packageCode;
   const packageName = resource.name ?? resource.package_name ?? resource.packageName;
   const total = parseNumeric(resource.total) ?? parseNumeric(resource.limit_num) ?? parseNumeric(resource.limitNum) ?? 0;
@@ -140,7 +150,7 @@ function normalizeEnterpriseResource(value: unknown): Record<string, unknown> | 
 /**
  * 提取资源账号列表
  */
-export function extractResourceAccounts(account: CodebuddySuiteAccountBase): Array<Record<string, unknown>> {
+export function extractResourceAccounts(account: Pick<CodebuddySuiteAccountBase, 'usage_raw' | 'quota_raw'>): Array<Record<string, unknown>> {
   const usageRoot = asRecord(account.usage_raw);
   const quotaRoot = asRecord(account.quota_raw);
   const userResource = asRecord(quotaRoot?.userResource) ?? usageRoot;

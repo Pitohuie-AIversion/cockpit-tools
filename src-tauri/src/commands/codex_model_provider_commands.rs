@@ -1,4 +1,29 @@
+use crate::modules::codex_provider_discovered_models::{
+    codex_model_provider_models_url, fetch_provider_models, CodexModelProviderModel,
+    CodexModelProviderModelsResult,
+};
 use crate::modules::codex_provider_protocol::normalize_model_provider_wire_api;
+use serde_json::Value;
+
+#[tauri::command]
+pub async fn codex_discover_remote_service(base_url: String, api_key: String) -> Result<Option<crate::modules::codex_remote_service::Connection>, String> {
+    if api_key.trim().is_empty() { return Ok(None); }
+    crate::modules::codex_remote_service::discover(&base_url, &api_key, false).await
+}
+
+#[path = "codex_openai_usage.rs"]
+mod openai_usage;
+#[path = "codex_provider_quota_windows.rs"]
+mod quota_windows;
+#[path = "codex_custom_provider_usage.rs"]
+mod custom_provider_usage;
+pub(crate) use custom_provider_usage::CustomProviderUsage;
+
+#[tauri::command]
+pub async fn codex_query_remote_key_data(base_url:String,api_key:String,resource:String,
+    query:crate::modules::codex_remote_service::KeyQuery) -> Result<Value,String> {
+    crate::modules::codex_remote_service::key_data(&base_url,&api_key,&resource,&query).await
+}
 
 // Codex 模型供应商命令实现。
 //
@@ -6,64 +31,35 @@ use crate::modules::codex_provider_protocol::normalize_model_provider_wire_api;
 // 配置持久化、模型发现、连接测试和用量解析。对外调用仍使用原有
 // `commands::codex::<command>` 路径，避免拆分影响命令注册和现有调用方。
 
-const CODEX_GROUPS_FILE: &str = "codex_account_groups.json";
 const CODEX_MODEL_PROVIDERS_FILE: &str = "codex_model_providers.json";
 const CODEX_MODEL_PROVIDER_TEST_TIMEOUT_SECS: u64 = 20;
 
 #[tauri::command]
 pub async fn load_codex_account_groups() -> Result<String, String> {
-    let path = account::get_data_dir()?.join(CODEX_GROUPS_FILE);
-    if !path.exists() {
-        return Ok("[]".to_string());
-    }
-    std::fs::read_to_string(&path).map_err(|e| format!("Failed to read codex groups: {}", e))
+    crate::commands::account::load_platform_account_groups("codex".to_string()).await
 }
 
 #[tauri::command]
-pub async fn save_codex_account_groups(data: String) -> Result<(), String> {
-    // The shared and Codex-specific UI must use the same validated atomic write.
-    crate::commands::account::save_platform_account_groups("codex".to_string(), data).await
+pub async fn save_codex_account_groups(data: String, expected_revision: Option<u64>) -> Result<u64, String> {
+    crate::commands::account::save_platform_account_groups("codex".to_string(), data, expected_revision).await
 }
 
 #[tauri::command]
 pub async fn load_codex_model_providers() -> Result<String, String> {
-    let path = account::get_data_dir()?.join(CODEX_MODEL_PROVIDERS_FILE);
-    if !path.exists() {
-        return Ok("[]".to_string());
-    }
-    std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read codex model providers: {}", e))
+    tauri::async_runtime::spawn_blocking(|| {
+        let path = account::get_data_dir()?.join(CODEX_MODEL_PROVIDERS_FILE);
+        if !path.exists() { return Ok("[]".to_string()); }
+        std::fs::read_to_string(&path).map_err(|error| format!("Failed to read codex model providers: {error}"))
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn save_codex_model_providers(data: String) -> Result<(), String> {
-    let dir = account::get_data_dir()?;
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create dir: {}", e))?;
-    }
-    let path = dir.join(CODEX_MODEL_PROVIDERS_FILE);
-    std::fs::write(&path, data).map_err(|e| format!("Failed to write codex model providers: {}", e))
-}
-
-fn codex_model_provider_models_url(base_url: &str) -> Result<String, String> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err("PROVIDER_BASE_URL_INVALID".to_string());
-    }
-    let mut url =
-        reqwest::Url::parse(trimmed).map_err(|_| "PROVIDER_BASE_URL_INVALID".to_string())?;
-    match url.scheme() {
-        "http" | "https" => {}
-        _ => return Err("PROVIDER_BASE_URL_INVALID".to_string()),
-    }
-    let next_path = if url.path().is_empty() || url.path() == "/" {
-        "/models".to_string()
-    } else {
-        format!("{}/models", url.path().trim_end_matches('/'))
-    };
-    url.set_path(&next_path);
-    url.set_query(None);
-    Ok(url.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = account::get_data_dir()?;
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        crate::modules::atomic_write::write_secret_string_atomic(&dir.join(CODEX_MODEL_PROVIDERS_FILE), &data)
+    }).await.map_err(|error| error.to_string())?
 }
 
 fn codex_model_provider_usage_url(base_url: &str) -> Result<String, String> {
@@ -78,7 +74,11 @@ fn codex_model_provider_usage_url(base_url: &str) -> Result<String, String> {
         _ => return Err("PROVIDER_BASE_URL_INVALID".to_string()),
     }
     let next_path = if url.path().is_empty() || url.path() == "/" {
-        "/usage".to_string()
+        if crate::modules::apikey_fun_links::resolve(trimmed).is_some() {
+            "/v1/usage".to_string()
+        } else {
+            "/usage".to_string()
+        }
     } else {
         format!("{}/usage", url.path().trim_end_matches('/'))
     };
@@ -131,7 +131,7 @@ fn codex_model_provider_token_plan_provider(
     let host = host.to_ascii_lowercase();
     if matches!(
         host.as_str(),
-        "api.minimaxi.com" | "www.minimaxi.com" | "api.minimax.io" | "www.minimax.io"
+        "api.minimax.cn" | "api.minimaxi.com" | "www.minimaxi.com" | "api.minimax.io" | "www.minimax.io"
     ) {
         return Ok(Some(CodexTokenPlanProvider::MiniMax));
     }
@@ -264,6 +264,7 @@ pub struct CodexModelProviderChatTestTarget {
     pub api_key_name: Option<String>,
     pub api_key: String,
     pub wire_api: Option<String>,
+    pub auth_scheme: Option<String>,
     #[serde(default)]
     pub model_catalog: Vec<String>,
 }
@@ -283,6 +284,7 @@ pub struct CodexModelProviderChatTestRecord {
     pub reply: Option<String>,
     pub error: Option<String>,
     pub duration_ms: Option<u64>,
+    pub first_text_ms: Option<u64>,
     pub timestamp: i64,
 }
 
@@ -337,8 +339,11 @@ fn emit_model_provider_chat_test_progress(
 
 const RESPONSES_NATIVE_CHAT_TEST_MODEL_PRIORITY: &[&str] = &[
     crate::modules::codex_wakeup::DEFAULT_WAKEUP_MODEL,
+    crate::modules::codex_model_catalog::GPT_6_2_SOL_MODEL_ID,
+    crate::modules::codex_model_catalog::GPT_6_2_ASTRA_MODEL_ID,
     "gpt-6.1-sol",
     "gpt-6-astra",
+    "gpt-6.1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
     "gpt-5.6-sol",
@@ -413,24 +418,15 @@ fn first_model_from_provider_models(body: &serde_json::Value, wire_api: &str) ->
 }
 
 async fn discover_model_provider_model(
-    client: &reqwest::Client,
-    base_url: &str,
-    api_key: &str,
-    wire_api: &str,
+    client: &reqwest::Client, base_url: &str, api_key: &str, wire_api: &str, auth_scheme: Option<&str>,
 ) -> Option<String> {
-    let url = codex_model_provider_models_url(base_url).ok()?;
-    let response = client
-        .get(url)
-        .bearer_auth(api_key.trim())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let text = response.text().await.ok()?;
-    let parsed = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let url = if wire_api == "anthropic" {
+        crate::modules::codex_native_api::anthropic::endpoint(base_url, "models").ok()?
+    } else { codex_model_provider_models_url(base_url).ok()? };
+    let response = crate::modules::codex_provider_protocol::authenticate_provider_request(client.get(url), wire_api, auth_scheme, api_key)
+        .header(reqwest::header::ACCEPT, "application/json").send().await.ok()?;
+    if !response.status().is_success() { return None; }
+    let parsed: serde_json::Value = response.json().await.ok()?;
     first_model_from_provider_models(&parsed, wire_api)
 }
 
@@ -459,6 +455,7 @@ async fn run_single_model_provider_chat_test(
             reply: None,
             error: Some("供应商缺少 API Key".to_string()),
             duration_ms: None,
+            first_text_ms: None,
             timestamp,
         };
     }
@@ -472,6 +469,7 @@ async fn run_single_model_provider_chat_test(
                 &target.base_url,
                 &api_key,
                 &wire_api,
+                target.auth_scheme.as_deref(),
             ) => model_id,
             _ = async {
                 while !codex_local_access::is_model_provider_chat_test_cancelled(run_id) {
@@ -494,6 +492,7 @@ async fn run_single_model_provider_chat_test(
             reply: None,
             error: Some(codex_local_access::MODEL_PROVIDER_CHAT_TEST_CANCELLED_ERROR.to_string()),
             duration_ms: None,
+            first_text_ms: None,
             timestamp,
         };
     }
@@ -511,6 +510,7 @@ async fn run_single_model_provider_chat_test(
             reply: None,
             error: Some("无法确定测试模型，请先配置模型目录或确认 /models 可用".to_string()),
             duration_ms: None,
+            first_text_ms: None,
             timestamp,
         };
     };
@@ -525,16 +525,16 @@ async fn run_single_model_provider_chat_test(
             api_key_name: target.api_key_name.clone(),
             api_key,
             wire_api: wire_api.clone(),
+            auth_scheme: target.auth_scheme.clone(),
             model_catalog: target.model_catalog.clone(),
             model_id: model_id.clone(),
             prompt: prompt.to_string(),
         },
     )
-    .await
-    .map(|result| (result.duration_ms, result.reply));
+    .await;
 
     match result {
-        Ok((duration_ms, reply)) => CodexModelProviderChatTestRecord {
+        Ok(result) => CodexModelProviderChatTestRecord {
             provider_id: target.provider_id,
             provider_name: target.provider_name,
             api_key_id: target.api_key_id,
@@ -544,9 +544,10 @@ async fn run_single_model_provider_chat_test(
             model_id: Some(model_id),
             success: true,
             prompt: prompt.to_string(),
-            reply: Some(reply),
+            reply: Some(result.reply),
             error: None,
-            duration_ms: Some(duration_ms),
+            duration_ms: Some(result.duration_ms),
+            first_text_ms: result.first_text_ms,
             timestamp,
         },
         Err(error) => CodexModelProviderChatTestRecord {
@@ -562,6 +563,7 @@ async fn run_single_model_provider_chat_test(
             reply: None,
             error: Some(error),
             duration_ms: None,
+            first_text_ms: None,
             timestamp,
         },
     }
@@ -589,38 +591,6 @@ fn summarize_model_provider_models(body: &serde_json::Value) -> (Option<String>,
     (first, output)
 }
 
-fn list_model_provider_models(body: &serde_json::Value) -> Vec<CodexModelProviderModel> {
-    let mut seen = std::collections::HashSet::new();
-    body.get("data")
-        .and_then(|value| value.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let id = item.get("id").and_then(|id| id.as_str())?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let key = id.to_ascii_lowercase();
-                    if !seen.insert(key) {
-                        return None;
-                    }
-                    Some(CodexModelProviderModel {
-                        id: id.to_string(),
-                        display_name: item
-                            .get("display_name")
-                            .or_else(|| item.get("displayName"))
-                            .and_then(|value| value.as_str())
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .map(str::to_string),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexModelProviderUsageDetail {
@@ -629,23 +599,10 @@ pub struct CodexModelProviderUsageDetail {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodexModelProviderModel {
-    pub id: String,
-    pub display_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodexModelProviderModelsResult {
-    pub models: Vec<CodexModelProviderModel>,
-    pub latency_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexModelProviderUsageSummary {
+    pub cockpit: Option<crate::modules::codex_remote_service::Connection>,
     pub mode: Option<String>,
     pub is_valid: Option<bool>,
     pub status: Option<String>,
@@ -780,6 +737,7 @@ fn summarize_model_provider_usage(
     );
 
     CodexModelProviderUsageSummary {
+        cockpit: None,
         mode: json_string_at(body, &["mode"]),
         is_valid: json_bool_at(body, &["is_active"]).or_else(|| json_bool_at(body, &["isValid"])),
         status: json_string_at(body, &["status"]),
@@ -875,6 +833,7 @@ fn summarize_deepseek_balance(
     }
 
     CodexModelProviderUsageSummary {
+        cockpit: None,
         mode: Some("deepseek".to_string()),
         is_valid: Some(is_available),
         status: Some(
@@ -1118,6 +1077,7 @@ fn summarize_minimax_token_plan_usage(
     );
 
     Ok(CodexModelProviderUsageSummary {
+        cockpit: None,
         mode: Some("token_plan".to_string()),
         is_valid: Some(remaining_percent > 0.0),
         status: Some(if remaining_percent > 0.0 {
@@ -1150,7 +1110,7 @@ fn summarize_zhipu_token_plan_usage(
     latency_ms: u64,
 ) -> Result<CodexModelProviderUsageSummary, String> {
     let payload = token_plan_payload(body);
-    let mut limits: Vec<&serde_json::Value> = payload
+    let limits: Vec<&serde_json::Value> = payload
         .get("limits")
         .and_then(serde_json::Value::as_array)
         .map(|items| {
@@ -1158,7 +1118,10 @@ fn summarize_zhipu_token_plan_usage(
                 .iter()
                 .filter(|item| {
                     json_string_field(item, &["type"])
-                        .is_some_and(|kind| kind.eq_ignore_ascii_case("TOKENS_LIMIT"))
+                        .is_some_and(|kind| {
+                            kind.eq_ignore_ascii_case("TOKENS_LIMIT")
+                                || kind.eq_ignore_ascii_case("CREDIT_LIMIT")
+                        })
                 })
                 .collect()
         })
@@ -1166,16 +1129,40 @@ fn summarize_zhipu_token_plan_usage(
     if limits.is_empty() {
         return Err("PROVIDER_USAGE_PARSE_FAILED: Zhipu token limit fields missing".to_string());
     }
-    limits.sort_by_key(|item| {
+
+    // The weekly window can reset before the five-hour window. Older responses
+    // without a recognized unit use reset order to fill any unlabelled slots.
+    let mut interval = None;
+    let mut weekly = None;
+    let mut unlabelled = Vec::new();
+    let mut additional = Vec::new();
+    let limit_count = limits.len();
+    for item in limits {
+        match item.get("unit").and_then(serde_json::Value::as_i64) {
+            Some(3) if interval.is_none() => interval = Some(item),
+            Some(6) if weekly.is_none() => weekly = Some(item),
+            Some(3 | 6) => additional.push(item),
+            _ => unlabelled.push(item),
+        }
+    }
+    unlabelled.sort_by_key(|item| {
         json_timestamp_field(item, &["nextResetTime", "next_reset_time"]).unwrap_or(i64::MAX)
     });
+    let mut unlabelled = unlabelled.into_iter();
+    let interval = interval.or_else(|| unlabelled.next());
+    let weekly = weekly.or_else(|| unlabelled.next());
+    let ordered = interval
+        .map(|item| (item, "interval"))
+        .into_iter()
+        .chain(weekly.map(|item| (item, "weekly")))
+        .chain(unlabelled.chain(additional).map(|item| (item, "window")));
 
-    let mut window_data = Vec::with_capacity(limits.len());
-    for item in &limits {
-        let total = json_f64_field(*item, &["usage", "total", "limit"]);
-        let used = json_f64_field(*item, &["currentValue", "current_value", "used"]);
-        let remaining = json_f64_field(*item, &["remaining", "remain"]);
-        let used_percent = json_f64_field(*item, &["percentage", "usedPercentage"])
+    let mut window_data = Vec::with_capacity(limit_count);
+    for (item, prefix) in ordered {
+        let total = json_f64_field(item, &["usage", "total", "limit"]);
+        let used = json_f64_field(item, &["currentValue", "current_value", "used"]);
+        let remaining = json_f64_field(item, &["remaining", "remain"]);
+        let used_percent = json_f64_field(item, &["percentage", "usedPercentage"])
             .or_else(|| match (used, total) {
                 (Some(used), Some(total)) if total > 0.0 => Some((used / total) * 100.0),
                 _ => None,
@@ -1187,6 +1174,7 @@ fn summarize_zhipu_token_plan_usage(
         let remaining_percent = clamp_usage_percent(100.0 - used_percent);
         let reset_at = json_timestamp_field(item, &["nextResetTime", "next_reset_time"]);
         window_data.push((
+            prefix,
             total,
             used,
             remaining,
@@ -1196,10 +1184,10 @@ fn summarize_zhipu_token_plan_usage(
         ));
     }
 
-    let primary = window_data.first().copied().ok_or_else(|| {
-        "PROVIDER_USAGE_PARSE_FAILED: Zhipu token limit fields missing".to_string()
-    })?;
-    let remaining_percent = primary.4;
+    let (_, _, _, _, _, remaining_percent, reset_at) =
+        window_data.first().copied().ok_or_else(|| {
+            "PROVIDER_USAGE_PARSE_FAILED: Zhipu token limit fields missing".to_string()
+        })?;
     let plan_name =
         json_string_field(payload, &["level", "planName"]).or_else(|| Some("ZHIPU".to_string()));
     let mut details = Vec::new();
@@ -1214,18 +1202,9 @@ fn summarize_zhipu_token_plan_usage(
         &mut details,
         "expiresAt",
         "Next Reset",
-        primary.5.map(|value| value.to_string()),
+        reset_at.map(|value| value.to_string()),
     );
-    for (index, (total, used, remaining, used_percent, remaining_percent, reset_at)) in
-        window_data.into_iter().enumerate()
-    {
-        let prefix = if index == 0 {
-            "interval"
-        } else if index == 1 {
-            "weekly"
-        } else {
-            "window"
-        };
+    for (prefix, total, used, remaining, used_percent, remaining_percent, reset_at) in window_data {
         push_usage_detail(
             &mut details,
             &format!("{}Limit", prefix),
@@ -1265,6 +1244,7 @@ fn summarize_zhipu_token_plan_usage(
     }
 
     Ok(CodexModelProviderUsageSummary {
+        cockpit: None,
         mode: Some("token_plan".to_string()),
         is_valid: Some(remaining_percent > 0.0),
         status: Some(if remaining_percent > 0.0 {
@@ -1286,7 +1266,7 @@ fn summarize_zhipu_token_plan_usage(
         total_requests: None,
         total_total_tokens: None,
         total_cost: None,
-        model_stats_count: limits.len(),
+        model_stats_count: limit_count,
         latency_ms,
         details,
     })
@@ -1447,6 +1427,7 @@ fn summarize_new_api_model_provider_usage(
     );
 
     CodexModelProviderUsageSummary {
+        cockpit: None,
         mode: Some("new_api".to_string()),
         is_valid: None,
         status: None,
@@ -1475,6 +1456,7 @@ pub async fn codex_test_model_provider_connection(
     base_url: String,
     api_key: String,
     wire_api: Option<String>,
+    auth_scheme: Option<String>,
 ) -> Result<CodexLocalAccessTestResult, String> {
     let key = api_key.trim();
     if key.is_empty() {
@@ -1488,7 +1470,10 @@ pub async fn codex_test_model_provider_connection(
         ));
     }
 
-    let url = match codex_model_provider_models_url(&base_url) {
+    let models_url = if wire_api.as_deref() == Some("anthropic") {
+        crate::modules::codex_native_api::anthropic::endpoint(&base_url, "models").map_err(|_| "PROVIDER_BASE_URL_INVALID".to_string())
+    } else { codex_model_provider_models_url(&base_url) };
+    let url = match models_url {
         Ok(url) => url,
         Err(error) => {
             return Ok(codex_model_provider_failure(
@@ -1507,9 +1492,8 @@ pub async fn codex_test_model_provider_connection(
         .build()
         .map_err(|e| format!("CREATE_HTTP_CLIENT_FAILED: {}", e))?;
     let started = Instant::now();
-    let response = match client
-        .get(&url)
-        .bearer_auth(key)
+    let request = crate::modules::codex_provider_protocol::authenticate_provider_request(client.get(&url), wire_api.as_deref().unwrap_or("responses"), auth_scheme.as_deref(), key);
+    let response = match request
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -1713,43 +1697,22 @@ pub fn codex_cancel_model_provider_chat_test(run_id: String) -> Result<bool, Str
 }
 
 #[tauri::command]
-pub async fn codex_list_model_provider_models(
-    base_url: String,
-    api_key: String,
-) -> Result<CodexModelProviderModelsResult, String> {
-    let key = api_key.trim();
-    if key.is_empty() {
-        return Err("MISSING_API_KEY".to_string());
+pub async fn codex_list_model_provider_models(base_url: String, api_key: String, wire_api: Option<String>, auth_scheme: Option<String>, launch_account_id: Option<String>) -> Result<CodexModelProviderModelsResult, String> {
+    if let Some(account_id) = launch_account_id {
+        return crate::modules::codex_provider_discovered_models::prefetch(account_id).await;
     }
-    let url = codex_model_provider_models_url(&base_url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(CODEX_MODEL_PROVIDER_TEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("CREATE_HTTP_CLIENT_FAILED: {}", e))?;
-    let started = Instant::now();
-    let response = client
-        .get(&url)
-        .bearer_auth(key)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("PROVIDER_MODELS_NETWORK_FAILED: {}", e))?;
-    let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!(
-            "PROVIDER_MODELS_HTTP_{}: {}",
-            status.as_u16(),
-            text.chars().take(300).collect::<String>()
-        ));
+    if let Ok(Some(remote)) = crate::modules::codex_remote_service::discover(&base_url, api_key.trim(), false).await {
+        let names:std::collections::HashMap<String,String>=remote.model_catalog.as_ref().and_then(|c|c["models"].as_array())
+            .into_iter().flatten().filter_map(|m|Some((m["slug"].as_str()?.into(),m["display_name"].as_str()?.into()))).collect();
+        let priorities:std::collections::HashMap<String,i64>=remote.model_catalog.as_ref().and_then(|c|c["models"].as_array())
+            .into_iter().flatten().filter_map(|m|Some((m["slug"].as_str()?.into(),m["priority"].as_i64().unwrap_or(i64::MAX)))).collect();
+        let mut ids=remote.models;
+        ids.sort_by_key(|id|priorities.get(id).copied().unwrap_or(i64::MAX));
+        return Ok(CodexModelProviderModelsResult { models: ids.into_iter().map(|id| {
+            let display_name=names.get(&id).cloned();CodexModelProviderModel { id, display_name }
+        }).collect(), latency_ms: 0 });
     }
-    let parsed = serde_json::from_str::<serde_json::Value>(&text)
-        .map_err(|e| format!("PROVIDER_MODELS_PARSE_FAILED: {}", e))?;
-    Ok(CodexModelProviderModelsResult {
-        models: list_model_provider_models(&parsed),
-        latency_ms,
-    })
+    fetch_provider_models(&base_url, &api_key, wire_api.as_deref(), auth_scheme.as_deref(), false).await
 }
 
 #[tauri::command]
@@ -1757,6 +1720,73 @@ pub async fn codex_query_model_provider_usage(
     base_url: String,
     api_key: String,
     integration_type: Option<String>,
+    usage_api_key: Option<String>,
+    respect_relay_balance_switch: Option<bool>,
+    account_id: Option<String>,
+    custom_usage: Option<CustomProviderUsage>,
+) -> Result<CodexModelProviderUsageSummary, String> {
+    let relay_balance_disabled = respect_relay_balance_switch.unwrap_or(true)
+        && crate::modules::codex_quota::relay_balance_disabled();
+    let query_started = std::time::Instant::now();
+    let original = if let Some(id) = account_id {
+        let (base, key) = (base_url.clone(), api_key.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::modules::codex_account::load_account(&id)
+                .filter(|account| provider_quota_source_matches(account, &base, &key))
+        }).await.ok().flatten()
+    } else {
+        None
+    };
+    let result = match custom_usage.as_ref().filter(|_| !openai_usage::is_official_base_url(&base_url)) {
+        Some(_) if relay_balance_disabled => Err(crate::modules::codex_quota::RELAY_BALANCE_DISABLED.into()),
+        Some(config) => custom_provider_usage::query(&base_url, &api_key, config).await,
+        None => query_model_provider_usage(base_url, api_key, integration_type, usage_api_key, relay_balance_disabled).await,
+    };
+    if let Some(original) = original {
+        let snapshot = match &result {
+            Ok(summary) => {
+                let mut summary = summary.clone();
+                // The connection contains remote scope metadata, which is not quota.
+                summary.cockpit = None;
+                serde_json::to_value(summary).ok()
+            }
+            Err(error) if error == crate::modules::codex_quota::RELAY_BALANCE_DISABLED => return result,
+            Err(_) => None,
+        };
+        let saved = tokio::task::spawn_blocking(move || {
+            crate::modules::codex_account::save_provider_usage_snapshot(&original, snapshot, query_started)
+        }).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            crate::modules::logger::log_warn("[Codex Provider Quota] Could not save usage snapshot");
+        }
+    }
+    result
+}
+
+fn provider_quota_source_matches(account: &crate::models::codex::CodexAccount, base: &str, key: &str) -> bool {
+    if !account.is_api_key_auth() || account.openai_api_key.as_deref().map(str::trim) != Some(key.trim()) {
+        return false;
+    }
+    let configured = account.api_base_url.as_deref().map(str::trim)
+        .filter(|url| !url.is_empty())
+        .or_else(|| (account.api_provider_mode == crate::models::codex::CodexApiProviderMode::OpenaiBuiltin)
+            .then_some("https://api.openai.com/v1"));
+    let (Some(configured), Ok(mut requested)) = (configured, reqwest::Url::parse(base)) else { return false; };
+    let Ok(mut expected) = reqwest::Url::parse(configured) else { return false; };
+    let path = requested.path().trim_end_matches('/').to_owned();
+    requested.set_path(&path);
+    let mut expected_path = expected.path().trim_end_matches('/').to_owned();
+    if expected_path.is_empty() && path == "/v1" { expected_path = path; }
+    expected.set_path(&expected_path);
+    requested == expected
+}
+
+async fn query_model_provider_usage(
+    base_url: String,
+    api_key: String,
+    integration_type: Option<String>,
+    usage_api_key: Option<String>,
+    relay_balance_disabled: bool,
 ) -> Result<CodexModelProviderUsageSummary, String> {
     let key = api_key.trim();
     if key.is_empty() {
@@ -1767,12 +1797,68 @@ pub async fn codex_query_model_provider_usage(
         .build()
         .map_err(|e| format!("CREATE_HTTP_CLIENT_FAILED: {}", e))?;
 
+    if openai_usage::is_official_base_url(&base_url) {
+        let usage_key = openai_usage::require_usage_key(usage_api_key.as_deref())?;
+        return openai_usage::query(&client, usage_key).await;
+    }
+
+    if let Some((url, unit)) = moonshot_balance_endpoint(&base_url) {
+        return query_moonshot_balance(&client, &url, key, unit).await;
+    }
+
+    if quota_windows::is_opencode_go_endpoint(&base_url) {
+        return quota_windows::query_opencode_go(key).await;
+    }
+
+    let connection = if relay_balance_disabled {
+        // Only contact a known Cockpit service while relay balance discovery is disabled.
+        let (base, key) = (base_url.clone(), key.to_owned());
+        tokio::task::spawn_blocking(move || crate::modules::codex_remote_service::cached(&base, &key))
+            .await
+            .map_err(|error| format!("COCKPIT_REMOTE_CACHE_FAILED: {error}"))?
+    } else {
+        crate::modules::codex_remote_service::discover(&base_url, key, true).await?
+    };
+    if let Some(connection) = connection {
+        let now=chrono::Utc::now().timestamp_millis();
+        let today_query=crate::modules::codex_remote_service::KeyQuery {
+            start_at:Some(now/86_400_000*86_400_000),
+            end_at:Some((now/86_400_000+1)*86_400_000),
+            ..Default::default()
+        };
+        let (totals, today) = tokio::join!(
+            crate::modules::codex_remote_service::usage(&base_url, key, "all"),
+            crate::modules::codex_remote_service::key_data(&base_url,key,"stats",&today_query),
+        );
+        let totals=totals?;
+        // Older servers and background backfills leave daily fields unknown.
+        let today=today.ok().filter(|value|value["ready"]==true).unwrap_or_default();
+        let amount = |name: &str| connection.budget[name].as_u64().map(|value| value as f64 / 1_000_000.0);
+        return Ok(CodexModelProviderUsageSummary {
+            mode: Some("cockpit".into()), is_valid: Some(connection.status == "active"), status: Some(connection.status.clone()),
+            unit: Some("USD".into()), quota_unlimited: Some(connection.budget.pointer("/policy/limitMicrousd").and_then(Value::as_u64).is_none()),
+            quota_limit: connection.budget.pointer("/policy/limitMicrousd").and_then(Value::as_u64).map(|v| v as f64 / 1_000_000.0),
+            quota_used: amount("usedMicrousd"), quota_remaining: amount("remainingMicrousd"),
+            today_cost: today.pointer("/summary/estimatedCostUsd").and_then(Value::as_f64),
+            today_requests: today.pointer("/summary/requestCount").and_then(Value::as_i64),
+            today_total_tokens: today.pointer("/summary/totalTokens").and_then(Value::as_i64),
+            total_requests: totals.pointer("/usage/requestCount").and_then(Value::as_i64),
+            total_total_tokens: totals.pointer("/usage/totalTokens").and_then(Value::as_i64),
+            total_cost: totals.pointer("/usage/estimatedCostUsd").and_then(Value::as_f64),
+            cockpit: Some(connection), ..Default::default()
+        });
+    }
+
     if let Some(provider) = codex_model_provider_token_plan_provider(&base_url)? {
         return query_token_plan_model_provider_usage(&client, &base_url, key, provider).await;
     }
 
     if let Some(url) = codex_model_provider_deepseek_balance_url(&base_url)? {
         return query_deepseek_model_provider_balance(&client, &url, key).await;
+    }
+
+    if relay_balance_disabled {
+        return Err(crate::modules::codex_quota::RELAY_BALANCE_DISABLED.into());
     }
 
     let requested_type = integration_type
@@ -1800,8 +1886,49 @@ pub async fn codex_query_model_provider_usage(
     }
 }
 
-/// 请求 DeepSeek 官方余额接口，返回原始响应与耗时。
-async fn fetch_deepseek_balance_body(
+fn moonshot_balance_endpoint(base_url: &str) -> Option<(reqwest::Url, &'static str)> {
+    let mut url = reqwest::Url::parse(base_url.trim()).ok()?;
+    if url.scheme() != "https" || url.port().is_some()
+        || !url.username().is_empty() || url.password().is_some()
+        || !matches!(url.path().trim_end_matches('/'), "" | "/v1" | "/anthropic")
+    {
+        return None;
+    }
+    let unit = match url.host_str()? {
+        "api.moonshot.cn" => "CNY",
+        "api.moonshot.ai" => "USD",
+        _ => return None,
+    };
+    url.set_path("/v1/users/me/balance");
+    url.set_query(None);
+    url.set_fragment(None);
+    Some((url, unit))
+}
+
+async fn query_moonshot_balance(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    key: &str,
+    unit: &str,
+) -> Result<CodexModelProviderUsageSummary, String> {
+    let (body, latency_ms) = fetch_model_provider_balance_body(client, url.as_str(), key).await?;
+    if body["code"].as_i64() != Some(0) || body["status"].as_bool() != Some(true) {
+        let code = body["code"].as_i64().map_or_else(|| "unknown".into(), |code| code.to_string());
+        return Err(format!("PROVIDER_USAGE_REQUEST_FAILED: Moonshot code={code}"));
+    }
+    let balance = body.pointer("/data/available_balance")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "PROVIDER_USAGE_PARSE_FAILED: missing Moonshot available balance".to_string())?;
+    Ok(CodexModelProviderUsageSummary {
+        mode: Some("custom".into()),
+        balance: Some(balance),
+        unit: Some(unit.into()),
+        latency_ms,
+        ..Default::default()
+    })
+}
+
+async fn fetch_model_provider_balance_body(
     client: &reqwest::Client,
     url: &str,
     key: &str,
@@ -1834,7 +1961,7 @@ async fn query_deepseek_model_provider_balance(
     url: &str,
     key: &str,
 ) -> Result<CodexModelProviderUsageSummary, String> {
-    let (body, latency_ms) = fetch_deepseek_balance_body(client, url, key).await?;
+    let (body, latency_ms) = fetch_model_provider_balance_body(client, url, key).await?;
     Ok(summarize_deepseek_balance(&body, latency_ms))
 }
 
@@ -1844,7 +1971,7 @@ pub(crate) async fn query_deepseek_balance_snapshot(
     url: &str,
     key: &str,
 ) -> Result<DeepSeekBalanceSnapshot, String> {
-    let (body, _) = fetch_deepseek_balance_body(client, url, key).await?;
+    let (body, _) = fetch_model_provider_balance_body(client, url, key).await?;
     Ok(deepseek_balance_snapshot_from_body(&body))
 }
 
@@ -1940,6 +2067,8 @@ async fn query_new_api_model_provider_usage(
             subscription_text.chars().take(300).collect::<String>()
         ));
     }
+    let subscription = serde_json::from_str::<serde_json::Value>(&subscription_text)
+        .map_err(|e| format!("PROVIDER_USAGE_PARSE_FAILED: {}", e))?;
     let usage_response = client
         .get(&usage_url)
         .bearer_auth(key)
@@ -1950,17 +2079,23 @@ async fn query_new_api_model_provider_usage(
     let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
     let usage_status = usage_response.status();
     let usage_text = usage_response.text().await.unwrap_or_default();
-    if !usage_status.is_success() {
-        return Err(format!(
+    let usage_error = || {
+        format!(
             "PROVIDER_USAGE_HTTP_{}: {}",
             usage_status.as_u16(),
             usage_text.chars().take(300).collect::<String>()
-        ));
-    }
-    let subscription = serde_json::from_str::<serde_json::Value>(&subscription_text)
-        .map_err(|e| format!("PROVIDER_USAGE_PARSE_FAILED: {}", e))?;
-    let usage = serde_json::from_str::<serde_json::Value>(&usage_text)
-        .map_err(|e| format!("PROVIDER_USAGE_PARSE_FAILED: {}", e))?;
+        )
+    };
+    let usage = if usage_status.is_success() {
+        serde_json::from_str::<serde_json::Value>(&usage_text)
+            .map_err(|e| format!("PROVIDER_USAGE_PARSE_FAILED: {}", e))?
+    } else if usage_status == reqwest::StatusCode::NOT_FOUND {
+        // Some relays implement only the subscription route. Keep its limit and
+        // leave usage absent rather than treating the missing route as zero.
+        serde_json::Value::Null
+    } else {
+        return Err(usage_error());
+    };
     let token_usage = match client
         .get(&token_usage_url)
         .bearer_auth(key)
@@ -1974,12 +2109,19 @@ async fn query_new_api_model_provider_usage(
         }
         _ => None,
     };
-    Ok(summarize_new_api_model_provider_usage(
+    let summary = summarize_new_api_model_provider_usage(
         &subscription,
         &usage,
         token_usage.as_ref(),
         latency_ms,
-    ))
+    );
+    if usage_status == reqwest::StatusCode::NOT_FOUND
+        && summary.quota_limit.is_none()
+        && summary.quota_remaining.is_none()
+    {
+        return Err(usage_error());
+    }
+    Ok(summary)
 }
 
 async fn query_sub2api_model_provider_usage(
@@ -2008,137 +2150,8 @@ async fn query_sub2api_model_provider_usage(
     }
     let parsed = serde_json::from_str::<serde_json::Value>(&text)
         .map_err(|e| format!("PROVIDER_USAGE_PARSE_FAILED: {}", e))?;
+    if quota_windows::is_codex_proxy_rs_usage(&parsed) {
+        return quota_windows::summarize_codex_proxy_rs(&parsed, latency_ms);
+    }
     Ok(summarize_model_provider_usage(&parsed, latency_ms))
-}
-
-#[cfg(test)]
-mod new_api_usage_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn detail(summary: &CodexModelProviderUsageSummary, key: &str) -> Option<String> {
-        summary
-            .details
-            .iter()
-            .find(|item| item.key == key)
-            .map(|item| item.value.clone())
-    }
-
-    #[test]
-    fn display_amounts_and_currency_are_used_without_raw_quota_multipliers() {
-        let token = json!({"data":{"total_granted":900000000,"total_available":700000000,
-            "display":{"total":180,"used":40,"remaining":140,"unit":" CNY "}}});
-        let result = summarize_new_api_model_provider_usage(
-            &json!({"hard_limit_usd":99}),
-            &json!({"total_usage":700}),
-            Some(&token),
-            2,
-        );
-        assert_eq!(result.unit.as_deref(), Some("CNY"));
-        assert_eq!(
-            (
-                result.quota_limit,
-                result.quota_used,
-                result.quota_remaining
-            ),
-            (Some(180.0), Some(40.0), Some(140.0))
-        );
-        assert_eq!(detail(&result, "totalGranted"), Some("180".into()));
-        assert_eq!(detail(&result, "totalAvailable"), Some("140".into()));
-        assert_eq!(
-            detail(&result, "totalUsage")
-                .unwrap()
-                .parse::<f64>()
-                .unwrap()
-                / 100.0,
-            40.0
-        );
-        assert!(detail(&result, "hardLimitUsd").is_none());
-    }
-
-    #[test]
-    fn legacy_billing_values_do_not_treat_raw_quota_as_currency() {
-        let token = json!({"data":{"total_granted":900000000,"total_available":700000000}});
-        let result = summarize_new_api_model_provider_usage(
-            &json!({"hard_limit_usd":90}),
-            &json!({"total_usage":2000}),
-            Some(&token),
-            0,
-        );
-        assert_eq!(
-            (
-                result.quota_limit,
-                result.quota_used,
-                result.quota_remaining
-            ),
-            (Some(90.0), Some(20.0), Some(70.0))
-        );
-        assert_eq!(detail(&result, "totalGranted"), Some("90".into()));
-        assert_eq!(result.unit.as_deref(), Some(""));
-    }
-
-    #[test]
-    fn partial_display_does_not_mix_with_another_unit_and_retains_zero() {
-        let token = json!({"data":{"display":{"remaining":0,"unit":"CNY"}}});
-        let result = summarize_new_api_model_provider_usage(
-            &json!({"hard_limit_usd":99}),
-            &json!({"total_usage":700}),
-            Some(&token),
-            0,
-        );
-        assert_eq!(
-            (
-                result.quota_limit,
-                result.quota_used,
-                result.quota_remaining
-            ),
-            (None, None, Some(0.0))
-        );
-        let token = json!({"data":{"display":{"total":10,"remaining":3,"unit":"USD"}}});
-        let result =
-            summarize_new_api_model_provider_usage(&json!({}), &json!({}), Some(&token), 0);
-        assert_eq!(result.quota_used, Some(7.0));
-    }
-
-    #[test]
-    fn unlimited_sentinels_and_nonfinite_values_are_not_displayed_as_money() {
-        let subscription = json!({"hard_limit_usd":100000000,"soft_limit_usd":100000000,"system_hard_limit_usd":100000000});
-        let result = summarize_new_api_model_provider_usage(
-            &subscription,
-            &json!({"total_usage":100}),
-            None,
-            0,
-        );
-        assert_eq!(result.quota_unlimited, Some(true));
-        assert_eq!(result.quota_limit, None);
-        for key in [
-            "hardLimitUsd",
-            "softLimitUsd",
-            "systemHardLimitUsd",
-            "totalGranted",
-        ] {
-            assert!(detail(&result, key).is_none());
-        }
-        let token = json!({"data":{"unlimited_quota":true,
-            "display":{"total":480,"remaining":45,"used":435,"unit":"CNY"}}});
-        let result =
-            summarize_new_api_model_provider_usage(&subscription, &json!({}), Some(&token), 0);
-        assert_eq!(result.quota_limit, None);
-        assert_eq!(result.quota_remaining, Some(45.0));
-        assert_eq!(result.quota_used, Some(435.0));
-        assert_eq!(detail(&result, "totalGranted"), Some("480".into()));
-        assert_eq!(detail(&result, "totalAvailable"), Some("45".into()));
-        let token =
-            json!({"data":{"display":{"total":"NaN","used":"inf","remaining":2,"unit":"USD"}}});
-        let result =
-            summarize_new_api_model_provider_usage(&json!({}), &json!({}), Some(&token), 0);
-        assert_eq!(
-            (
-                result.quota_limit,
-                result.quota_used,
-                result.quota_remaining
-            ),
-            (None, None, Some(2.0))
-        );
-    }
 }

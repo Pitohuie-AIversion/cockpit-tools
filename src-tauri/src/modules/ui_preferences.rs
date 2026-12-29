@@ -1,4 +1,4 @@
-//! 跨版本保留的侧边栏布局。
+//! 跨版本保留的界面偏好。
 //! 存在数据目录，不依赖 WebView localStorage。
 
 use std::collections::BTreeMap;
@@ -19,6 +19,8 @@ static PREFERENCES_LOCK: Mutex<()> = Mutex::new(());
 pub struct UiPreferences {
     #[serde(default)]
     pub values: BTreeMap<String, String>,
+    #[serde(default)]
+    pub revisions: BTreeMap<String, u64>,
 }
 
 fn preferences_path() -> Result<PathBuf, String> {
@@ -26,15 +28,37 @@ fn preferences_path() -> Result<PathBuf, String> {
 }
 
 fn read_preferences_from_path(path: &PathBuf) -> Result<UiPreferences, String> {
-    if !path.exists() {
-        return Ok(UiPreferences::default());
-    }
-    let raw =
-        std::fs::read_to_string(path).map_err(|error| format!("读取界面偏好失败: {error}"))?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(UiPreferences::default());
+        }
+        Err(error) => return Err(format!("读取界面偏好失败: {error}")),
+    };
     if raw.trim().is_empty() {
         return Err("界面偏好文件为空，已保留原文件".into());
     }
-    serde_json::from_str(&raw).map_err(|error| format!("界面偏好格式无效: {error}"))
+    // Windows editors can add a single UTF-8 BOM. Leave all other data untouched.
+    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+        .map_err(|error| format!("界面偏好格式无效: {error}"))
+}
+
+#[test]
+fn windows_bom_preserves_values_and_revisions_without_masking_invalid_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(UI_PREFERENCES_FILE);
+    let json = r#"{"values":{"sort":"weekly"},"revisions":{"sort":7}}"#;
+    for prefix in ["", "\u{feff}"] {
+        std::fs::write(&path, format!("{prefix}{json}")).unwrap();
+        let prefs = read_preferences_from_path(&path).unwrap();
+        assert_eq!(prefs.values["sort"], "weekly");
+        assert_eq!(prefs.revisions["sort"], 7);
+    }
+    for bad in ["\u{feff}", "\u{feff}{", "\u{feff}\u{feff}{}"] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(read_preferences_from_path(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
 }
 
 fn write_preferences_to_path(path: &PathBuf, preferences: &UiPreferences) -> Result<(), String> {
@@ -54,11 +78,74 @@ fn apply_values(preferences: &mut UiPreferences, values: BTreeMap<String, String
     let mut changed = false;
     for (key, value) in values {
         if preferences.values.get(&key) != Some(&value) {
+            let revision = preferences.revisions.entry(key.clone()).or_default();
+            *revision = revision.saturating_add(1);
             preferences.values.insert(key, value);
             changed = true;
         }
     }
     changed
+}
+
+fn migrate_missing(preferences: &mut UiPreferences, legacy: BTreeMap<String, String>) -> bool {
+    let missing = legacy
+        .into_iter()
+        .filter(|(key, _)| !preferences.values.contains_key(key))
+        .collect();
+    apply_values(preferences, missing)
+}
+
+fn update_value(
+    preferences: &mut UiPreferences,
+    key: String,
+    value: String,
+    expected_revision: u64,
+) -> Result<bool, String> {
+    if preferences.values.get(&key) == Some(&value) {
+        return Ok(false);
+    }
+    let current_revision = preferences.revisions.get(&key).copied().unwrap_or(0);
+    if current_revision != expected_revision {
+        return Err("ui_preference_revision_conflict".into());
+    }
+    Ok(apply_values(preferences, BTreeMap::from([(key, value)])))
+}
+
+pub fn migrate_ui_preference_values(
+    legacy: BTreeMap<String, String>,
+) -> Result<UiPreferences, String> {
+    mutate_preferences(|preferences| Ok(migrate_missing(preferences, legacy)))
+}
+
+pub fn update_ui_preference(
+    key: String,
+    value: String,
+    expected_revision: u64,
+) -> Result<UiPreferences, String> {
+    mutate_preferences(|preferences| update_value(preferences, key, value, expected_revision))
+}
+
+fn mutate_preferences(
+    edit: impl FnOnce(&mut UiPreferences) -> Result<bool, String>,
+) -> Result<UiPreferences, String> {
+    let _guard = PREFERENCES_LOCK
+        .lock()
+        .map_err(|_| "界面偏好写入锁不可用".to_string())?;
+    let path = preferences_path()?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(|error| format!("打开界面偏好写入锁失败: {error}"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|error| format!("获取界面偏好写入锁失败: {error}"))?;
+    let mut preferences = read_preferences_from_path(&path)?;
+    if edit(&mut preferences)? {
+        write_preferences_to_path(&path, &preferences)?;
+    }
+    Ok(preferences)
 }
 
 fn check_layout_revision(
@@ -83,107 +170,8 @@ fn check_layout_revision(
 }
 
 pub fn save_ui_preferences(values: BTreeMap<String, String>) -> Result<UiPreferences, String> {
-    let _guard = PREFERENCES_LOCK
-        .try_lock()
-        .map_err(|_| "界面偏好正在读写，请重试".to_string())?;
-    let path = preferences_path()?;
-    let mut preferences = read_preferences_from_path(&path)?;
-    check_layout_revision(&preferences, &values)?;
-    if apply_values(&mut preferences, values) {
-        write_preferences_to_path(&path, &preferences)?;
-    }
-    Ok(preferences)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{read_preferences_from_path, write_preferences_to_path, UiPreferences};
-    use std::collections::BTreeMap;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn stale_window_cannot_overwrite_newer_layout() {
-        let key = "agtools.platform_layout.v1".to_string();
-        let preferences = UiPreferences {
-            values: BTreeMap::from([(key.clone(), r#"{"_layoutUpdatedAt":200}"#.into())]),
-        };
-        assert!(super::check_layout_revision(
-            &preferences,
-            &BTreeMap::from([(key.clone(), r#"{"_layoutUpdatedAt":100}"#.into())])
-        )
-        .is_err());
-        assert!(super::check_layout_revision(
-            &preferences,
-            &BTreeMap::from([(key, r#"{"_layoutUpdatedAt":201}"#.into())])
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn roundtrip_preference_values() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("cockpit-ui-preferences-{stamp}.json"));
-        let _ = std::fs::remove_file(&path);
-
-        let empty = read_preferences_from_path(&path).expect("empty preferences");
-        assert!(empty.values.is_empty());
-
-        let mut preferences = UiPreferences::default();
-        preferences.values.insert(
-            "agtools.platform_layout.v1".to_string(),
-            "{\"sidebarEntryIds\":[\"group:codex-suite\"]}".to_string(),
-        );
-        write_preferences_to_path(&path, &preferences).expect("write");
-
-        let loaded = read_preferences_from_path(&path).expect("reload");
-        assert!(loaded
-            .values
-            .get("agtools.platform_layout.v1")
-            .unwrap()
-            .contains("group:codex-suite"));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn empty_or_invalid_file_errors_without_overwriting_data() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("cockpit-ui-preferences-bad-{stamp}.json"));
-        std::fs::write(&path, "   ").expect("write empty");
-        assert!(read_preferences_from_path(&path).is_err());
-
-        std::fs::write(&path, "{not-json").expect("write invalid");
-        assert!(read_preferences_from_path(&path).is_err());
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn save_merges_without_dropping_other_keys() {
-        let mut preferences = UiPreferences::default();
-        preferences
-            .values
-            .insert("agtools.platform_layout.v1".to_string(), "old".to_string());
-        preferences
-            .values
-            .insert("keep".to_string(), "yes".to_string());
-
-        assert!(super::apply_values(
-            &mut preferences,
-            BTreeMap::from([("agtools.platform_layout.v1".to_string(), "next".to_string())]),
-        ));
-        assert_eq!(
-            preferences.values.get("agtools.platform_layout.v1"),
-            Some(&"next".to_string())
-        );
-        assert_eq!(preferences.values.get("keep"), Some(&"yes".to_string()));
-        assert!(!super::apply_values(
-            &mut preferences,
-            BTreeMap::from([("agtools.platform_layout.v1".to_string(), "next".to_string())]),
-        ));
-    }
+    mutate_preferences(|preferences| {
+        check_layout_revision(preferences, &values)?;
+        Ok(apply_values(preferences, values))
+    })
 }

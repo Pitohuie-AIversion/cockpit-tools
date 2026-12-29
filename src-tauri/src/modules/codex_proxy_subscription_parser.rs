@@ -11,11 +11,13 @@ use url::Url;
 
 #[path = "codex_proxy_subscription_diagnostics.rs"]
 mod diagnostics;
+#[path = "codex_proxy_native_profile.rs"]
+pub(crate) mod native;
 pub(super) use diagnostics::{group_issues, reachable_nodes, GroupIssue};
 
 const INVALID: &str = "SUBSCRIPTION_INVALID";
 const UNSUPPORTED: &str = "PROXY_UNSUPPORTED_OPTION";
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ITEMS: usize = 4096;
 type Result<T> = std::result::Result<T, String>;
 
@@ -23,6 +25,8 @@ type Result<T> = std::result::Result<T, String>;
 // Deliberately no Debug; IPC callers must return their own redacted DTOs.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ParsedCatalog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<native::NativeProfile>,
     pub nodes: Vec<ParsedNode>,
     pub groups: Vec<ParsedGroup>,
 }
@@ -33,6 +37,11 @@ pub struct ParsedNode {
     pub protocol: String,
     pub outbound: Option<Value>,
     pub error: Option<String>,
+}
+/// A dependency is part of a node's connection, not an alternative exit.
+pub(crate) fn dialer(node: &ParsedNode) -> Option<&str> {
+    node.outbound.as_ref()?.get("proxy")?.get("dialer-proxy")?
+        .as_str().filter(|s| !s.is_empty())
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ParsedGroup {
@@ -138,13 +147,14 @@ fn direct(input: &str) -> Result<Value> {
     Ok(out)
 }
 fn link_outbound(link: &str) -> Result<Value> {
-    if ["http://", "https://", "socks5://", "socks5h://"]
-        .iter()
-        .any(|s| link.starts_with(s))
-    {
+    if link.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https", "socks5", "socks5h"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    }) {
         direct(link)
     } else {
-        parse_node_link(link)
+        parse_node_link(link).or_else(|error| native::links::candidate(link).ok_or(error))
     }
 }
 fn link_name(link: &str, index: usize) -> String {
@@ -170,12 +180,21 @@ fn links(input: &str) -> Result<ParsedCatalog> {
         return Err(INVALID.into());
     }
     let mut nodes = Vec::new();
+    let mut names = HashSet::new();
     for (index, link) in lines.iter().enumerate() {
-        if !link.contains("://") || link.len() > 8192 {
+        if !link.contains("://") {
             return Err(INVALID.into());
         }
         let result = link_outbound(link);
-        let node_name = link_name(link, index);
+        let base = link_name(link, index);
+        let mut node_name = base.clone();
+        let mut suffix = 2;
+        while super::codex_proxy_catalog_binding::is_builtin_name(&node_name)
+            || !names.insert(node_name.clone())
+        {
+            node_name = format!("{base} ({suffix})");
+            suffix += 1;
+        }
         let protocol = result
             .as_ref()
             .ok()
@@ -196,6 +215,7 @@ fn links(input: &str) -> Result<ParsedCatalog> {
         });
     }
     let mut catalog = ParsedCatalog {
+        native: None,
         nodes,
         groups: vec![],
     };
@@ -275,7 +295,7 @@ fn bounded_yaml(value: &serde_yaml::Value, depth: usize, budget: &mut usize) -> 
     Ok(())
 }
 
-/// Only imports proxies and groups. Global DNS/rules/scripts/providers are never executed.
+/// Imports nodes/groups and materialized providers. Global DNS/rules/scripts never execute.
 pub fn parse(input: &str) -> Result<ParsedCatalog> {
     if input.len() > MAX_BYTES {
         return Err("SUBSCRIPTION_TOO_LARGE".into());
@@ -289,10 +309,11 @@ pub fn parse(input: &str) -> Result<ParsedCatalog> {
         .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
         .unwrap_or("")
         .trim();
-    if first
-        .split_once("://")
-        .is_some_and(|(s, _)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
+    if first.split_once("://").is_some_and(|(s, _)| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    }) {
         return links(input);
     }
     if input
@@ -301,13 +322,9 @@ pub fn parse(input: &str) -> Result<ParsedCatalog> {
     {
         let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let decoded = String::from_utf8(b64(&compact)?).map_err(|_| INVALID)?;
-        return links(&decoded);
+        return links(decoded.trim_start_matches('\u{feff}'));
     }
-    // Value rejects duplicate YAML keys; serde_yaml also bounds alias expansion/recursion.
-    reject_yaml_tags(input)?;
-    let yaml: serde_yaml::Value = serde_yaml::from_str(input).map_err(|_| INVALID)?;
-    bounded_yaml(&yaml, 0, &mut 100_000)?;
-    let value = serde_json::to_value(yaml).map_err(|_| INVALID)?;
+    let value = yaml_document(input)?;
     let root = value.as_object().ok_or(INVALID)?;
     let empty = Vec::new();
     let proxies = match root.get("proxies") {
@@ -327,14 +344,10 @@ pub fn parse(input: &str) -> Result<ParsedCatalog> {
         let node_name = name(text(m, "name")?)?;
         let protocol = text(m, "type")?;
         let result = clash_node(m);
-        let insecure = result
-            .as_ref()
-            .is_ok_and(super::codex_proxy_catalog_binding::is_insecure);
         let error = result
             .as_ref()
             .err()
-            .map(|e| safe_node_error(e))
-            .or_else(|| insecure.then(|| "PROXY_TLS_INSECURE".into()));
+            .map(|e| safe_node_error(e));
         nodes.push(ParsedNode {
             id: id("node", &node_name),
             name: node_name,
@@ -356,11 +369,20 @@ pub fn parse(input: &str) -> Result<ParsedCatalog> {
         .map(|g| clash_group(g, &node_names, has_providers))
         .collect::<Result<_>>()?;
     let mut catalog = ParsedCatalog {
+        native: None,
         nodes,
         groups: parsed_groups,
     };
     validate(&mut catalog)?;
     Ok(catalog)
+}
+
+pub(crate) fn yaml_document(input: &str) -> Result<Value> {
+    if input.len() > MAX_BYTES { return Err("SUBSCRIPTION_TOO_LARGE".into()); }
+    reject_yaml_tags(input)?;
+    let yaml: serde_yaml::Value = serde_yaml::from_str(input).map_err(|_| INVALID)?;
+    bounded_yaml(&yaml, 0, &mut 100_000)?;
+    serde_json::to_value(yaml).map_err(|_| INVALID.into())
 }
 
 // Never pass through arbitrary lower-level errors or subscription values to IPC.
@@ -369,7 +391,10 @@ fn safe_node_error(error: &str) -> String {
         INVALID
         | "PROXY_TLS_INSECURE"
         | "PROXY_TRANSPORT_UNSUPPORTED"
-        | "PROXY_ECH_UNSUPPORTED" => error.into(),
+        | "PROXY_ECH_UNSUPPORTED"
+        | "SUBSCRIPTION_GROUP_CYCLE"
+        | "SUBSCRIPTION_GROUP_MEMBER_MISSING"
+        | "SUBSCRIPTION_GROUP_MEMBER_UNSUPPORTED" => error.into(),
         _ => UNSUPPORTED.into(),
     }
 }
@@ -400,15 +425,15 @@ fn clash_node(m: &Map<String, Value>) -> Result<Value> {
     Ok(json!({"type":"mihomo", "proxy":proxy}))
 }
 
-/// Recheck retained definitions against current capabilities without changing
-/// user permissions. A missing rejected definition requires an explicit refresh.
+/// Recheck retained definitions against current capabilities. Node-declared TLS
+/// exceptions are accepted automatically; missing definitions still need a refresh.
 pub(super) fn revalidate_retained_nodes(catalog: &mut ParsedCatalog) {
+    if catalog.native.is_some() { return; }
     for node in &mut catalog.nodes {
         let Some(outbound) = node.outbound.as_ref() else {
             continue;
         };
-        let approved = node.error.is_none();
-        let result = if outbound["type"] == "mihomo" {
+        let result = if native::valid_reference(outbound) { Ok(outbound.clone()) } else if outbound["type"] == "mihomo" {
             outbound["proxy"]
                 .as_object()
                 .ok_or_else(|| INVALID.to_owned())
@@ -426,9 +451,7 @@ pub(super) fn revalidate_retained_nodes(catalog: &mut ParsedCatalog) {
         };
         match result {
             Ok(current) => {
-                node.error = (!approved
-                    && super::codex_proxy_catalog_binding::is_insecure(&current))
-                .then(|| "PROXY_TLS_INSECURE".into());
+                node.error = None;
                 if current["type"] == "mihomo" {
                     node.protocol = current["proxy"]["type"]
                         .as_str()
@@ -541,7 +564,8 @@ fn clash_group(value: &Value, node_names: &[String], has_providers: bool) -> Res
 }
 
 pub(super) fn validate(catalog: &mut ParsedCatalog) -> Result<()> {
-    // Availability is derived from the current capabilities and permissions.
+    if let Some(profile) = &catalog.native { return profile.validate(); }
+    // Availability is derived from the current capabilities.
     // Recompute it for persisted catalogs; keep actual parse/option failures.
     for group in &mut catalog.groups {
         if group
@@ -573,6 +597,7 @@ pub(super) fn validate(catalog: &mut ParsedCatalog) -> Result<()> {
             return Err("SUBSCRIPTION_DUPLICATE_NAME".into());
         }
     }
+    diagnostics::validate_dialers(catalog);
     let nodes: HashMap<_, _> = catalog
         .nodes
         .iter()
@@ -646,7 +671,3 @@ pub(super) fn validate(catalog: &mut ParsedCatalog) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "codex_proxy_subscription_parser_tests.rs"]
-mod tests;

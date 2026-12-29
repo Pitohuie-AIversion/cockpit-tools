@@ -1,20 +1,24 @@
+import '../styles/pages/wakeup-verification.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { subscribeTauriEvent } from "../utils/tauriEventListener";
 import { confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
-import { openUrl } from '@tauri-apps/plugin-opener';
-import { ChevronLeft, ShieldCheck, X } from 'lucide-react';
+import { AntigravityErrorActions } from '../components/antigravity/AntigravityErrorDialog';
+import { ShieldCheck, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import { ModalErrorMessage, useModalErrorState } from '../components/ModalErrorMessage';
-import { useEscClose } from '../hooks/useEscClose';
+import { useEscCloseTopmost } from '../hooks/useEscClose';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { LOCAL_HISTORY_TIMEOUT, useLocalHistory, type LocalHistoryRead } from '../hooks/useLocalHistory';
 import { OverviewTabsHeader } from '../components/OverviewTabsHeader';
 import { MultiSelectFilterDropdown, type MultiSelectFilterOption } from '../components/MultiSelectFilterDropdown';
 import { useAccountStore } from '../stores/useAccountStore';
 import { Page } from '../types/navigation';
 import {
-  collectAntigravityQuotaModelKeys,
   filterAntigravityModelOptions,
   getAntigravityModelDisplayName,
+  getPreferredAntigravityWakeupModelId,
   type AntigravityModelOption,
 } from '../utils/antigravityModels';
 import {
@@ -34,12 +38,7 @@ import {
   maskSensitiveValue,
   PRIVACY_MODE_CHANGED_EVENT,
 } from '../utils/privacy';
-import {
-  loadWakeupOfficialLsVersionMode,
-  saveWakeupOfficialLsVersionMode,
-  WAKEUP_OFFICIAL_LS_VERSION_CHANGED_EVENT,
-  type WakeupOfficialLsVersionMode,
-} from '../utils/wakeupOfficialLsVersion';
+import { formatWakeupRuntimeError } from '../utils/wakeupRuntimeError';
 
 interface WakeupVerificationPageProps {
   onNavigate?: (page: Page) => void;
@@ -101,6 +100,7 @@ interface WakeupVerificationBatchResult {
   tosViolationCount: number;
   failedCount: number;
   records: WakeupVerificationStateItem[];
+  storageError?: string;
 }
 
 const DEFAULT_PROMPT = 'hi';
@@ -185,6 +185,9 @@ function matchesDetailFilter(item: WakeupVerificationStateItem, filter: DetailFi
   return isFailedStatus(normalized);
 }
 
+const readHistory = (retry: boolean): Promise<LocalHistoryRead<WakeupVerificationBatchHistoryItem>> =>
+  invoke('wakeup_verification_load_history', { retry });
+
 export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPageProps) {
   const { t, i18n } = useTranslation();
   const { accounts, fetchAccounts } = useAccountStore();
@@ -193,7 +196,20 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: 'success' | 'warning' | 'error' } | null>(null);
   const [availableModels, setAvailableModels] = useState<AvailableModel[]>([]);
-  const [historyBatches, setHistoryBatches] = useState<WakeupVerificationBatchHistoryItem[]>([]);
+  const {
+    records: savedBatches, loading: historyLoading, migrationPending: historyMigrating,
+    error: historyReadError, refresh: refreshHistory, updateRecords: updateHistoryRecords,
+  } = useLocalHistory(readHistory);
+  const [latestBatch, setLatestBatch] = useState<WakeupVerificationBatchHistoryItem | null>(null);
+  const historyBatches = useMemo(() => {
+    if (!latestBatch || savedBatches.some(batch => batch.batchId === latestBatch.batchId)) return savedBatches;
+    return mergeHistoryBatches(savedBatches, [latestBatch]);
+  }, [savedBatches, latestBatch]);
+  useEffect(() => {
+    if (latestBatch && savedBatches.some(batch => batch.batchId === latestBatch.batchId)) {
+      setLatestBatch(null);
+    }
+  }, [latestBatch, savedBatches]);
   const [liveStates, setLiveStates] = useState<Record<string, WakeupVerificationStateItem>>({});
 
   const [showConfigModal, setShowConfigModal] = useState(false);
@@ -230,9 +246,6 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
   const [configTagFilter, setConfigTagFilter] = useState<string[]>([]);
   const [configGroupFilter, setConfigGroupFilter] = useState<string[]>([]);
   const [accountGroups, setAccountGroups] = useState<AccountGroup[]>([]);
-  const [officialLsVersionMode, setOfficialLsVersionMode] = useState<WakeupOfficialLsVersionMode>(
-    () => loadWakeupOfficialLsVersionMode(),
-  );
 
   const activeBatchIdRef = useRef<string | null>(null);
   const accountSelectAllRef = useRef<HTMLInputElement | null>(null);
@@ -370,32 +383,12 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
     [filteredConfigAccountIds.length, selectedVisibleAccountsCount],
   );
 
-  const quotaModelKeys = useMemo(() => collectAntigravityQuotaModelKeys(accounts), [accounts]);
-  const filteredModels = useMemo(
-    () =>
-      filterAntigravityModelOptions(availableModels, {
-        allowedModelKeys: quotaModelKeys,
-        includeNonRecommended: false,
-      }),
-    [availableModels, quotaModelKeys],
-  );
+  const filteredModels = availableModels;
 
-  const preferredDefaultModelId = useMemo(() => {
-    if (filteredModels.length === 0) {
-      return '';
-    }
-    const flashModel = filteredModels.find((model) => {
-      const displayName = (
-        model.displayName ||
-        getAntigravityModelDisplayName(model.id) ||
-        model.id
-      )
-        .trim()
-        .toLowerCase();
-      return displayName.includes('flash');
-    });
-    return flashModel?.id || filteredModels[0].id;
-  }, [filteredModels]);
+  const preferredDefaultModelId = useMemo(
+    () => getPreferredAntigravityWakeupModelId(filteredModels),
+    [filteredModels],
+  );
 
   const modelNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -505,14 +498,6 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
     (value?: string | null) => maskSensitiveValue(value, privacyModeEnabled),
     [privacyModeEnabled],
   );
-  const handleOfficialLsVersionModeChange = useCallback((value: string) => {
-    const nextMode =
-      value === 'lt_1_21_6'
-        ? 'lt_1_21_6'
-        : 'gte_1_21_6';
-    setOfficialLsVersionMode(nextMode);
-    saveWakeupOfficialLsVersionMode(nextMode);
-  }, []);
   const resolveAccountPlanBadge = useCallback(
     (accountId?: string | null) => {
       if (!accountId) return null;
@@ -523,19 +508,10 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
     [accountById],
   );
 
-  const fetchHistory = async () => {
-    const result = await invoke<WakeupVerificationBatchHistoryItem[]>('wakeup_verification_load_history');
-    setHistoryBatches((result || []).sort((a, b) => b.verifiedAt - a.verifiedAt));
-  };
-
-  const fetchModels = async (accountList: typeof accounts = accounts) => {
-    const allowedModelKeys = collectAntigravityQuotaModelKeys(accountList);
+  const fetchModels = async () => {
     try {
       const models = await invoke<AvailableModel[]>('fetch_available_models');
-      const filtered = filterAntigravityModelOptions(models || [], {
-        allowedModelKeys,
-        includeNonRecommended: false,
-      });
+      const filtered = filterAntigravityModelOptions(models || []);
       if (filtered.length > 0) {
         setAvailableModels(filtered);
       } else {
@@ -565,8 +541,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
       try {
         await fetchAccounts();
         if (!active) return;
-        const latestAccounts = useAccountStore.getState().accounts;
-        await Promise.all([fetchHistory(), fetchModels(latestAccounts)]);
+        await fetchModels();
       } catch (error) {
         if (!active) return;
         setNotice({ text: String(error), tone: 'error' });
@@ -577,39 +552,6 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
       active = false;
     };
   }, [fetchAccounts]);
-
-  useEffect(() => {
-    const syncMode = () => {
-      setOfficialLsVersionMode(loadWakeupOfficialLsVersionMode());
-    };
-    const handleModeChanged = (event: Event) => {
-      const detail = (event as CustomEvent<WakeupOfficialLsVersionMode>).detail;
-      if (detail === 'lt_1_21_6' || detail === 'gte_1_21_6') {
-        setOfficialLsVersionMode(detail);
-        return;
-      }
-      syncMode();
-    };
-
-    window.addEventListener(
-      WAKEUP_OFFICIAL_LS_VERSION_CHANGED_EVENT,
-      handleModeChanged as EventListener,
-    );
-    window.addEventListener('focus', syncMode);
-    return () => {
-      window.removeEventListener(
-        WAKEUP_OFFICIAL_LS_VERSION_CHANGED_EVENT,
-        handleModeChanged as EventListener,
-      );
-      window.removeEventListener('focus', syncMode);
-    };
-  }, []);
-
-  useEffect(() => {
-    invoke('wakeup_set_official_ls_version_mode', { mode: officialLsVersionMode }).catch((error) => {
-      console.error('同步官方 LS 版本模式失败:', error);
-    });
-  }, [officialLsVersionMode]);
 
   useEffect(() => {
     if (!selectedModel && preferredDefaultModelId) {
@@ -674,8 +616,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
   }, [partiallyVisibleAccountsSelected]);
 
   useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
-    listen<WakeupVerificationProgressPayload>('wakeup://verification-progress', (event) => {
+    return subscribeTauriEvent<WakeupVerificationProgressPayload>('wakeup://verification-progress', (event) => {
       const payload = event.payload;
       if (!payload?.batchId) return;
 
@@ -698,15 +639,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
         if (detailMode !== 'running') return prev;
         return payload.batchId;
       });
-    }).then((fn) => {
-      unlisten = fn;
     });
-
-    return () => {
-      if (unlisten) {
-        unlisten();
-      }
-    };
   }, [detailMode]);
 
   const closeConfigModal = () => {
@@ -733,20 +666,31 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
     setShowDetailModal(false);
   };
 
-  useEscClose(showConfigModal, closeConfigModal);
-  useEscClose(showDetailModal, closeDetailModal);
+  const configDialog = useRef<HTMLDivElement>(null);
+  const detailDialog = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(configDialog, showConfigModal);
+  useModalFocusTrap(detailDialog, showDetailModal);
+  useEscCloseTopmost(showConfigModal, closeConfigModal, configDialog);
+  useEscCloseTopmost(showDetailModal, closeDetailModal, detailDialog);
 
   const handleDetailFilterChange = (filter: DetailFilter) => {
     clearDetailModalError();
     setDetailFilter(filter);
   };
 
-  const openDetailModal = (batch: WakeupVerificationBatchHistoryItem) => {
+  const openDetailModal = (batch: WakeupVerificationBatchHistoryItem, filter: DetailFilter = 'all') => {
     clearDetailModalError();
-    setDetailFilter('all');
+    setDetailFilter(filter);
     setDetailMode('history');
     setDetailBatchId(batch.batchId);
     setShowDetailModal(true);
+  };
+
+  const resultCell = (batch: WakeupVerificationBatchHistoryItem, filter: DetailFilter, count: number, tone: string, label: string) => {
+    const className = 'verification-count-badge is-' + tone;
+    const title = [t('accounts.actions.viewDetails'), label, count, formatTime(batch.verifiedAt)].join(' · ');
+    return <button type="button" className={className + ' workspace-test-count'} title={title}
+      aria-label={title} onClick={() => openDetailModal(batch, filter)}>{count}</button>;
   };
 
   const toggleAccountSelection = (accountId: string) => {
@@ -862,7 +806,8 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
       const deleted = await invoke<number>('wakeup_verification_delete_history', { batchIds });
       if (deleted > 0) {
         const deletedSet = new Set(batchIds);
-        setHistoryBatches((prev) => prev.filter((item) => !deletedSet.has(item.batchId)));
+        updateHistoryRecords((prev) => prev.filter((item) => !deletedSet.has(item.batchId)));
+        setLatestBatch((prev) => prev && deletedSet.has(prev.batchId) ? null : prev);
         setSelectedBatchIds((prev) => prev.filter((id) => !deletedSet.has(id)));
         setNotice({ text: t('messages.actionSuccess', { action: t('common.delete') }), tone: 'success' });
       }
@@ -921,26 +866,6 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
     return date.toLocaleString(locale);
   };
 
-  const copyText = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setNotice({ text: t('wakeup.errorUi.copySuccess'), tone: 'success' });
-    } catch (error) {
-      console.error('复制失败:', error);
-      setNotice({ text: t('wakeup.errorUi.copyFailed'), tone: 'error' });
-    }
-  };
-
-  const openValidationUrl = async (url: string) => {
-    try {
-      await openUrl(url);
-    } catch (error) {
-      console.error('打开验证地址失败:', error);
-      setNotice({ text: t('wakeup.errorUi.openFailed'), tone: 'error' });
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
-  };
-
   const ensureWakeupRuntimeReady = useCallback(async (options?: {
     reportError?: (message: string) => void;
   }): Promise<boolean> => {
@@ -948,7 +873,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
       setNotice({ text: message, tone: 'error' });
     });
     try {
-      await invoke('wakeup_ensure_runtime_ready', { officialLsVersionMode });
+      await invoke('wakeup_ensure_runtime_ready');
       return true;
     } catch (error) {
       const message = formatErrorMessage(error);
@@ -962,10 +887,10 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
         reportError(pathErrorText);
         return false;
       }
-      reportError(message);
+      reportError(formatWakeupRuntimeError(message, t));
       return false;
     }
-  }, [officialLsVersionMode, t]);
+  }, [t]);
 
   const runBatchVerification = async (options: {
     accountIds: string[];
@@ -1028,7 +953,6 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
         model,
         prompt,
         maxOutputTokens: 0,
-        officialLsVersionMode,
       });
 
       const finalBatch: WakeupVerificationBatchHistoryItem = {
@@ -1058,10 +982,18 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
         item: null,
       });
       setRunning(false);
-      setHistoryBatches((prev) => mergeHistoryBatches(prev, [finalBatch]));
+      setLatestBatch(finalBatch);
       setDetailMode('history');
       setDetailBatchId(result.batchId);
       setShowDetailModal(true);
+
+      if (result.storageError) {
+        reportDetailModalError(t('messages.actionFailed', {
+          action: t('common.save'),
+          error: result.storageError,
+        }));
+        return;
+      }
 
       const tone = result.failedCount > 0 ? 'warning' : 'success';
       setNotice({
@@ -1072,7 +1004,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
         tone,
       });
 
-      await fetchHistory();
+      refreshHistory();
     } catch (error) {
       console.error('批量验证失败:', error);
       activeBatchIdRef.current = null;
@@ -1154,29 +1086,6 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
     });
   };
 
-  const renderValidationActions = (item: WakeupVerificationStateItem) => {
-    if (!item.validationUrl) return null;
-    const formattedUrl = formatGoogleValidationUrl(item.validationUrl, item.accountEmail);
-    return (
-      <div className="verification-inline-actions">
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          onClick={() => openValidationUrl(formattedUrl)}
-        >
-          {t('wakeup.errorUi.completeVerification')}
-        </button>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          onClick={() => copyText(formattedUrl)}
-        >
-          {t('wakeup.errorUi.copyValidationUrl')}
-        </button>
-      </div>
-    );
-  };
-
   const renderDetailMessage = (item: WakeupVerificationStateItem) => {
     const normalizedStatus = normalizeStatus(item.status);
     if (normalizedStatus === STATUS_SUCCESS || normalizedStatus === STATUS_RUNNING) {
@@ -1216,7 +1125,19 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
 
       <div className="toolbar">
         <div className="toolbar-left">
-          <span className="wakeup-hint">{t('wakeup.historyCount', { count: historyBatches.length })}</span>
+          {!historyLoading && !historyMigrating && !historyReadError && (
+            <span className="wakeup-hint">{t('wakeup.historyCount', { count: historyBatches.length })}</span>
+          )}
+          {historyMigrating && <span className="wakeup-hint" role="status">{t('common.historyRestoring')}</span>}
+          {historyReadError && (
+            <div role="alert">
+              <span className="wakeup-hint">{historyReadError === LOCAL_HISTORY_TIMEOUT
+                ? t('common.dataQueryBusy') : historyReadError}</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => refreshHistory(true)}>
+                {t('common.retry')}
+              </button>
+            </div>
+          )}
         </div>
         <div className="toolbar-right verification-toolbar-actions">
           <button
@@ -1277,7 +1198,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
             {historyBatches.length === 0 ? (
               <tr>
                 <td colSpan={9} className="verification-empty-cell">
-                  {t('wakeup.historyEmpty')}
+                  {historyLoading ? t('common.loading') : !historyMigrating && !historyReadError && t('wakeup.historyEmpty')}
                 </td>
               </tr>
             ) : (
@@ -1294,19 +1215,19 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
                   <td>{formatTime(batch.verifiedAt)}</td>
                   <td>{resolveModelLabel(batch.model)}</td>
                   <td>
-                    <span className="verification-count-badge is-all">{batch.total}</span>
+                    {resultCell(batch, 'all', batch.total, 'all', t('wakeup.verification.filters.all'))}
                   </td>
                   <td>
-                    <span className="verification-count-badge is-success">{batch.successCount}</span>
+                    {resultCell(batch, 'success', batch.successCount, 'success', t('common.success'))}
                   </td>
                   <td>
-                    <span className="verification-count-badge is-warning">{batch.verificationRequiredCount}</span>
+                    {resultCell(batch, 'verification_required', batch.verificationRequiredCount, 'warning', t('wakeup.errorUi.verificationRequiredTitle'))}
                   </td>
                   <td>
-                    <span className="verification-count-badge is-tos-violation">{batch.tosViolationCount ?? 0}</span>
+                    {resultCell(batch, 'tos_violation', batch.tosViolationCount ?? 0, 'tos-violation', t('wakeup.errorUi.tosViolationTitle'))}
                   </td>
                   <td>
-                    <span className="verification-count-badge is-failed">{batch.failedCount}</span>
+                    {resultCell(batch, 'failed', batch.failedCount, 'failed', t('common.failed'))}
                   </td>
                   <td>
                     <div className="verification-inline-actions">
@@ -1335,55 +1256,31 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
 
       {showConfigModal && (
         <div className="modal-overlay">
-          <div className="modal wakeup-modal verification-config-modal" onClick={(e) => e.stopPropagation()}>
+          <div ref={configDialog} role="dialog" tabIndex={-1} aria-modal="true" aria-labelledby="verification-config-modal-title"
+            className="modal wakeup-modal verification-config-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <button
-                className="btn btn-secondary icon-only"
-                onClick={closeConfigModal}
-                title={t('common.back', '返回')}
-                aria-label={t('common.back', '返回')}
-                disabled={running}
-              >
-                <ChevronLeft size={14} />
-              </button>
-              <h2>{t('wakeup.verification.actions.runCheckNow', '立即检测')}</h2>
-              <button className="modal-close" onClick={closeConfigModal} disabled={running}>
+              <h2 id="verification-config-modal-title">{t('wakeup.verification.actions.runCheckNow', '立即检测')}</h2>
+              <button aria-label={t('common.close')} className="modal-close" onClick={closeConfigModal} disabled={running}>
                 <X />
               </button>
             </div>
             <div className="modal-body verification-modal-body">
               <ModalErrorMessage message={configModalError} scrollKey={configModalErrorScrollKey} />
               <div className="wakeup-form-group">
-                <label>{t('wakeup.form.antigravityVersion', 'Antigravity IDE Version')}</label>
-                <div className="verification-select-wrap">
-                  <select
-                    className="wakeup-input verification-select"
-                    value={officialLsVersionMode}
-                    onChange={(event) => handleOfficialLsVersionModeChange(event.target.value)}
-                  >
-                    <option value="gte_1_21_6">&gt;=1.21.6</option>
-                    <option value="lt_1_21_6">&lt;1.21.6</option>
-                  </select>
-                </div>
-              </div>
-              <div className="wakeup-form-group">
                 <label>{t('wakeup.form.modelSelect')}</label>
                 <div className="verification-select-wrap">
-                  <select
-                    className="wakeup-input verification-select"
+                  <SingleSelectDropdown
+                    className="verification-select-dropdown"
                     value={selectedModel}
-                    onChange={(event) => setSelectedModel(event.target.value)}
-                  >
-                    {filteredModels.length === 0 ? (
-                      <option value="">{t('wakeup.form.modelsEmpty')}</option>
-                    ) : (
-                      filteredModels.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.displayName || getAntigravityModelDisplayName(model.id) || model.id}
-                        </option>
-                      ))
-                    )}
-                  </select>
+                    disabled={filteredModels.length === 0}
+                    placeholder={t('wakeup.form.modelsEmpty')}
+                    ariaLabel={t('wakeup.form.modelSelect')}
+                    options={filteredModels.map((model) => ({
+                      value: model.id,
+                      label: model.displayName || getAntigravityModelDisplayName(model.id) || model.id,
+                    }))}
+                    onChange={setSelectedModel}
+                  />
                 </div>
               </div>
               <div className="verification-confirm-hint verification-run-hint">
@@ -1392,7 +1289,6 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
                   <li>{t('wakeup.verification.runHint.line1')}</li>
                   <li>{t('wakeup.verification.runHint.line2')}</li>
                   <li>{t('wakeup.verification.runHint.line3')}</li>
-                  <li>{t('wakeup.verification.runHint.line4')}</li>
                 </ul>
               </div>
               <div className="wakeup-form-group">
@@ -1414,7 +1310,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
                     <input
                       type="text"
                       className="verification-account-search"
-                      placeholder={t('accounts.search.placeholder', '搜索账号...')}
+                      placeholder={t('common.shared.search', '搜索账号...')}
                       value={accountSearchQuery}
                       onChange={(e) => setAccountSearchQuery(e.target.value)}
                     />
@@ -1465,6 +1361,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
                   {filteredConfigAccounts.map((account) => {
                     const maskedEmail = maskAccountText(account.email);
                     const isSelected = selectedAccountSet.has(account.id);
+                    const planBadge = resolveAccountPlanBadge(account.id);
                     return (
                       <label
                         key={account.id}
@@ -1480,6 +1377,11 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
                         <span className="verification-account-item-email" title={maskedEmail}>
                           {maskedEmail}
                         </span>
+                        {planBadge && (
+                          <span className={`tier-badge ${planBadge.className}`} title={planBadge.rawTier || planBadge.label}>
+                            {planBadge.label}
+                          </span>
+                        )}
                       </label>
                     );
                   })}
@@ -1504,11 +1406,11 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
 
       {showDetailModal && (
         <div className="modal-overlay">
-          <div className="modal wakeup-modal verification-progress-modal" onClick={(e) => e.stopPropagation()}>
+          <div ref={detailDialog} role="dialog" tabIndex={-1} aria-modal="true" aria-labelledby="verification-progress-modal-title"
+            className="modal wakeup-modal verification-progress-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <button className="btn btn-secondary icon-only" onClick={closeDetailModal} title={t('common.back', '返回')} aria-label={t('common.back', '返回')}><ChevronLeft size={14} /></button>
-              <h2>{t('accounts.actions.viewDetails')}</h2>
-              <button className="modal-close" onClick={closeDetailModal}>
+              <h2 id="verification-progress-modal-title">{t('accounts.actions.viewDetails')}</h2>
+              <button aria-label={t('common.close')} className="modal-close" onClick={closeDetailModal}>
                 <X />
               </button>
             </div>
@@ -1571,7 +1473,7 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
                         <div className="verification-progress-main">
                           <span className="verification-account-email">{maskAccountText(item.accountEmail)}</span>
                           {planBadge ? (
-                            <span className={`tier-badge ${planBadge.className}`}>
+                            <span className={`tier-badge ${planBadge.className}`} title={planBadge.rawTier || planBadge.label}>
                               {planBadge.label}
                             </span>
                           ) : null}
@@ -1590,24 +1492,10 @@ export function WakeupVerificationPage({ onNavigate }: WakeupVerificationPagePro
                             : ''}
                         </div>
                         {renderDetailMessage(item)}
-                        {item.validationUrl ? renderValidationActions(item) : null}
-                        {item.appealUrl ? (
-                          <div className="verification-inline-actions">
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => openValidationUrl(item.appealUrl!)}
-                            >
-                              {t('wakeup.errorUi.submitAppeal')}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => copyText(item.appealUrl!)}
-                            >
-                              {t('wakeup.errorUi.copyAppealUrl')}
-                            </button>
-                          </div>
+                        {(item.lastMessage && item.status !== STATUS_SUCCESS && item.status !== STATUS_RUNNING) || item.validationUrl || item.appealUrl ? (
+                          <AntigravityErrorActions accountId={item.accountId}
+                            message={item.lastMessage ?? undefined} appealUrl={item.appealUrl}
+                            validationUrl={formatGoogleValidationUrl(item.validationUrl || '', item.accountEmail)} />
                         ) : null}
                       </li>
                     );

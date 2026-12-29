@@ -17,8 +17,13 @@ pub fn delete_ssh_server(server_id: String) -> Result<SshServerList, String> {
 }
 
 #[tauri::command]
-pub fn select_ssh_server(server_id: Option<String>) -> Result<SshServerList, String> {
-    ssh_server::select_server(server_id)
+pub fn select_ssh_servers(server_ids: Vec<String>) -> Result<SshServerList, String> {
+    ssh_server::select_servers(server_ids)
+}
+
+#[tauri::command]
+pub fn set_ssh_server_selected(server_id: String, selected: bool) -> Result<SshServerList, String> {
+    ssh_server::set_server_selected(&server_id, selected)
 }
 
 #[tauri::command]
@@ -29,6 +34,7 @@ pub async fn test_ssh_server_connection(server_id: String) -> Result<String, Str
 #[tauri::command]
 pub async fn sync_current_codex_account_to_ssh_server(
     server_id: Option<String>,
+    restart_for: Option<String>,
 ) -> Result<SshCodexSyncResult, String> {
-    ssh_server::sync_current_account_to_server(server_id).await
+    ssh_server::sync_current_account_to_server(server_id, restart_for).await
 }

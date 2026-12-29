@@ -4,40 +4,66 @@ use crate::modules::codebuddy_cn_oauth;
 use tauri::{AppHandle, Emitter};
 
 use crate::models::workbuddy::{WorkbuddyAccount, WorkbuddyOAuthStartResponse};
-use crate::modules::{logger, workbuddy_account, workbuddy_oauth};
+use crate::modules::{config, logger, process, workbuddy_account, workbuddy_oauth};
 
-async fn refresh_workbuddy_account_after_login(account: WorkbuddyAccount) -> WorkbuddyAccount {
-    let account_id = account.id.clone();
-    match workbuddy_account::refresh_account_token(&account_id).await {
-        Ok(refreshed) => refreshed,
-        Err(e) => {
-            logger::log_warn(&format!(
-                "[WorkBuddy OAuth] 登录后刷新失败，保留原账号信息：account_id={}, error={}",
-                account_id, e
-            ));
-            account
-        }
-    }
+use crate::modules::login_quota_refresh::{schedule, Login};
+
+#[tauri::command]
+pub async fn list_workbuddy_accounts() -> Result<Vec<WorkbuddyAccount>, String> {
+    tokio::task::spawn_blocking(workbuddy_account::list_accounts_checked)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn list_workbuddy_accounts() -> Result<Vec<WorkbuddyAccount>, String> {
-    workbuddy_account::list_accounts_checked()
+pub async fn get_workbuddy_credit_packages(
+    account_id: String,
+    package_codes: Vec<String>,
+    expired: bool,
+    page: u32,
+    locale: String,
+) -> Result<serde_json::Value, String> {
+    let account = load_billing_account(account_id).await?;
+    workbuddy_oauth::fetch_credit_packages(&account, &package_codes, expired, page, &locale).await
 }
 
 #[tauri::command]
-pub fn delete_workbuddy_account(account_id: String) -> Result<(), String> {
-    workbuddy_account::remove_account(&account_id)
+pub async fn get_workbuddy_recent_credit_usage(
+    account_id: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    let account = load_billing_account(account_id).await?;
+    workbuddy_oauth::fetch_recent_credit_usage(&account).await
+}
+
+async fn load_billing_account(account_id: String) -> Result<WorkbuddyAccount, String> {
+    tauri::async_runtime::spawn_blocking(move || workbuddy_account::load_account(&account_id))
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "WORKBUDDY_ACCOUNT_NOT_FOUND".to_string())
 }
 
 #[tauri::command]
-pub fn delete_workbuddy_accounts(account_ids: Vec<String>) -> Result<(), String> {
-    workbuddy_account::remove_accounts(&account_ids)
+pub async fn delete_workbuddy_account(account_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || workbuddy_account::remove_account(&account_id))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn import_workbuddy_from_json(json_content: String) -> Result<Vec<WorkbuddyAccount>, String> {
-    workbuddy_account::import_from_json(&json_content)
+pub async fn delete_workbuddy_accounts(account_ids: Vec<String>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || workbuddy_account::remove_accounts(&account_ids))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn import_workbuddy_from_json(
+    json_content: String,
+    webview: tauri::Webview,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<Vec<WorkbuddyAccount>, String> {
+    workbuddy_account::import_from_json(json_content, progress.map(|id| id.channel_on(webview)))
+        .await
 }
 
 #[tauri::command]
@@ -51,10 +77,18 @@ pub async fn import_workbuddy_from_local(app: AppHandle) -> Result<Vec<Workbuddy
         None => return Err("未在本机 WorkBuddy 客户端中找到登录信息".to_string()),
     };
 
-    match workbuddy_oauth::build_payload_from_token(&local_payload.access_token).await {
+    match workbuddy_oauth::build_login_from_token(&local_payload.access_token).await {
         Ok(mut payload) => {
             if payload.uid.is_none() {
                 payload.uid = local_payload.uid.clone();
+            }
+            if payload
+                .enterprise_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                payload.enterprise_id = local_payload.enterprise_id.clone();
+                payload.enterprise_name = local_payload.enterprise_name.clone();
             }
             if payload.nickname.is_none() {
                 payload.nickname = local_payload.nickname.clone();
@@ -90,40 +124,29 @@ pub async fn import_workbuddy_from_local(app: AppHandle) -> Result<Vec<Workbuddy
         }
     }
 
-    let mut account = workbuddy_account::upsert_account(local_payload.clone())?;
+    // A shared token is not proof of identity. Only the binding-aware
+    // maintenance task may retire a duplicate after importing the account.
+    let account = tauri::async_runtime::spawn_blocking(move || {
+        workbuddy_account::upsert_account(local_payload)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
 
-    for existing in workbuddy_account::list_accounts() {
-        if existing.id == account.id {
-            continue;
-        }
-        if existing.access_token != account.access_token {
-            continue;
-        }
-        let is_placeholder = existing.email.trim().eq_ignore_ascii_case("unknown")
-            || existing.email.trim().is_empty()
-            || existing
-                .uid
-                .as_deref()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-        if is_placeholder {
-            if let Err(err) = workbuddy_account::remove_account(&existing.id) {
-                logger::log_warn(&format!(
-                    "[WorkBuddy Import Local] 清理占位账号失败：id={}, error={}",
-                    existing.id, err
-                ));
-            }
-        }
-    }
-
-    account = refresh_workbuddy_account_after_login(account).await;
+    schedule(Login::Workbuddy, &account.id, false);
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(vec![account])
 }
 
 #[tauri::command]
-pub fn export_workbuddy_accounts(account_ids: Vec<String>) -> Result<String, String> {
-    workbuddy_account::export_accounts(&account_ids)
+pub async fn export_workbuddy_accounts(
+    account_ids: Vec<String>,
+    include_report: Option<bool>,
+) -> Result<crate::modules::account_export::Response, String> {
+    tokio::task::spawn_blocking(move || {
+        workbuddy_account::export_accounts(&account_ids)?.response(include_report.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -202,6 +225,7 @@ pub async fn workbuddy_oauth_login_start() -> Result<WorkbuddyOAuthStartResponse
 pub async fn workbuddy_oauth_login_complete(
     app: AppHandle,
     login_id: String,
+    reauth_account_id: Option<String>,
 ) -> Result<WorkbuddyAccount, String> {
     logger::log_info(&format!(
         "WorkBuddy OAuth complete 命令触发：login_id={}",
@@ -210,8 +234,8 @@ pub async fn workbuddy_oauth_login_complete(
 
     let result: Result<WorkbuddyAccount, String> = async {
         let payload = workbuddy_oauth::complete_login(&login_id).await?;
-        let mut account = workbuddy_account::upsert_account(payload)?;
-        account = refresh_workbuddy_account_after_login(account).await;
+        let account =
+            workbuddy_account::upsert_account_with_target(payload, reauth_account_id.as_deref())?;
         Ok(account)
     }
     .await;
@@ -224,12 +248,7 @@ pub async fn workbuddy_oauth_login_complete(
     }
 
     let account = result?;
-    if let Err(err) = workbuddy_account::run_quota_alert_if_needed() {
-        logger::log_warn(&format!(
-            "[QuotaAlert][WorkBuddy] 登录后预警检查失败：{}",
-            err
-        ));
-    }
+    schedule(Login::Workbuddy, &account.id, true);
     let _ = crate::modules::tray::update_tray_menu(&app);
 
     logger::log_info(&format!(
@@ -253,8 +272,9 @@ pub async fn add_workbuddy_account_with_token(
     app: AppHandle,
     access_token: String,
 ) -> Result<WorkbuddyAccount, String> {
-    let payload = workbuddy_oauth::build_payload_from_token(&access_token).await?;
+    let payload = workbuddy_oauth::build_login_from_token(&access_token).await?;
     let account = workbuddy_account::upsert_account(payload)?;
+    schedule(Login::Workbuddy, &account.id, false);
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(account)
 }
@@ -286,6 +306,56 @@ pub async fn inject_workbuddy_to_vscode(
     let account = workbuddy_account::load_account(&account_id)
         .ok_or_else(|| format!("WorkBuddy account not found: {}", account_id))?;
 
+    let launch_warning = match super::workbuddy_instance::start_workbuddy_instance_with_account(
+        "__default__",
+        Some(&account_id),
+    )
+    .await
+    {
+        Ok(_) => None,
+        Err(err) => {
+            if let Some(path) = err.strip_prefix(process::WORKBUDDY_NODE_PATH_PREFIX) {
+                let _ = app.emit(
+                    "app:path_missing",
+                    serde_json::json!({
+                        "app": "workbuddy",
+                        "invalidWorkbuddyPath": path,
+                        "retry": { "kind": "switchAccount", "accountId": account_id }
+                    }),
+                );
+                return Err(process::format_workbuddy_app_path_error(
+                    err,
+                    &config::get_user_config().language,
+                ));
+            }
+            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 WorkBuddy 失败") {
+                logger::log_warn(&format!("WorkBuddy 默认实例启动失败：{}", err));
+                // 保持既有行为：即使应用路径异常，认证切换仍然落盘。由于此时无法
+                // 确认官方进程已退出，不在这里执行可能较慢的会话目录合并。
+                let account_to_write = account.clone();
+                let write_result = tauri::async_runtime::spawn_blocking(move || {
+                    workbuddy_account::write_account_to_default_client(&account_to_write)?;
+                    crate::modules::provider_current_state::record_switch_time(
+                        "WorkBuddy", &account_to_write.id, workbuddy_account::touch_last_used,
+                    );
+                    Ok::<_, String>(())
+                })
+                .await
+                .map_err(|error| format!("WorkBuddy 账号切换后台任务失败: {}", error));
+                if err.starts_with("APP_PATH_NOT_FOUND:") {
+                    let _ = app.emit(
+                        "app:path_missing",
+                        serde_json::json!({ "app": "workbuddy", "retry": { "kind": "default" } }),
+                    );
+                }
+                write_result??;
+                Some(err)
+            } else {
+                return Err(err);
+            }
+        }
+    };
+
     if let Err(err) = crate::modules::workbuddy_instance::update_default_settings(
         Some(Some(account_id.clone())),
         None,
@@ -297,37 +367,6 @@ pub async fn inject_workbuddy_to_vscode(
         "workbuddy",
         Some(account_id.as_str()),
     )?;
-
-    let launch_warning = match crate::commands::workbuddy_instance::workbuddy_start_instance(
-        "__default__".to_string(),
-    )
-    .await
-    {
-        Ok(_) => None,
-        Err(err) => {
-            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 WorkBuddy 失败") {
-                logger::log_warn(&format!("WorkBuddy 默认实例启动失败：{}", err));
-                // 保持既有行为：即使应用路径异常，认证切换仍然落盘。由于此时无法
-                // 确认官方进程已退出，不在这里执行可能较慢的会话目录合并。
-                let account_to_write = account.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    workbuddy_account::write_account_to_default_client(&account_to_write)
-                })
-                .await
-                .map_err(|error| format!("WorkBuddy 账号切换后台任务失败: {}", error))??;
-                if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("APP_PATH_NOT_FOUND:") {
-                    let _ = app.emit(
-                        "app:path_missing",
-                        serde_json::json!({ "app": "workbuddy", "retry": { "kind": "default" } }),
-                    );
-                }
-                Some(err)
-            } else {
-                return Err(err);
-            }
-        }
-    };
-
     let _ = crate::modules::tray::update_tray_menu(&app);
 
     if let Some(err) = launch_warning {
@@ -454,34 +493,63 @@ pub async fn checkin_workbuddy(
 }
 
 #[tauri::command]
-pub fn get_workbuddy_auto_checkin_config(
+pub async fn get_workbuddy_auto_checkin_config(
 ) -> Result<crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig, String> {
-    crate::modules::workbuddy_auto_checkin::get_config_checked()
+    tauri::async_runtime::spawn_blocking(crate::modules::workbuddy_auto_checkin::get_config_checked)
+        .await
+        .map_err(|error| format!("自动签到配置任务失败: {error}"))?
 }
 
 #[tauri::command]
-pub fn migrate_workbuddy_auto_checkin_config(
+pub async fn migrate_workbuddy_auto_checkin_config(
     legacy_config: crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig,
 ) -> Result<crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig, String> {
-    crate::modules::workbuddy_auto_checkin::migrate_config_if_missing(&legacy_config)
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::workbuddy_auto_checkin::migrate_config_if_missing(&legacy_config)
+    })
+    .await
+    .map_err(|error| format!("自动签到配置任务失败: {error}"))?
 }
 
 #[tauri::command]
-pub fn save_workbuddy_auto_checkin_config(
+pub async fn save_workbuddy_auto_checkin_config(
     config: crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig,
 ) -> Result<(), String> {
-    crate::modules::workbuddy_auto_checkin::save_config(&config)
+    tauri::async_runtime::spawn_blocking(move || crate::modules::workbuddy_auto_checkin::save_config(&config))
+        .await
+        .map_err(|error| format!("自动签到配置任务失败: {error}"))?
 }
 
 #[tauri::command]
-pub fn get_workbuddy_auto_checkin_logs(
-) -> Result<Vec<crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinLogRecord>, String> {
-    crate::modules::workbuddy_auto_checkin::get_logs_checked()
+pub async fn stage_workbuddy_auto_checkin_legacy_logs(snapshot: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::workbuddy_auto_checkin::stage_legacy_webview_logs(&snapshot)
+    })
+    .await
+    .map_err(|error| format!("签到历史任务失败: {error}"))?
 }
 
 #[tauri::command]
-pub fn clear_workbuddy_auto_checkin_logs() -> Result<(), String> {
-    crate::modules::workbuddy_auto_checkin::save_logs(&[])
+pub async fn get_workbuddy_auto_checkin_logs(
+    retry: Option<bool>,
+) -> Result<
+    crate::modules::wakeup_history_store::HistoryRead<
+        crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinLogRecord,
+    >,
+    String,
+> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::workbuddy_auto_checkin::get_logs_checked(retry.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| format!("签到历史任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn clear_workbuddy_auto_checkin_logs() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(crate::modules::workbuddy_auto_checkin::clear_logs)
+        .await
+        .map_err(|error| format!("签到历史任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -494,4 +562,76 @@ pub async fn run_workbuddy_auto_checkin_now(
         force.unwrap_or(false),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn probe_workbuddy_model(
+    account_id: String,
+    model: String,
+    keep_conversation: Option<bool>,
+) -> Result<crate::modules::workbuddy_model_probe::WorkbuddyModelProbeResult, String> {
+    let account = load_billing_account(account_id).await?;
+    crate::modules::workbuddy_model_probe::probe_model(&account, &model, keep_conversation.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn fetch_workbuddy_cloud_models(
+    account_id: String,
+) -> Result<Vec<crate::modules::workbuddy_model_probe::WorkbuddyCloudModel>, String> {
+    let account = load_billing_account(account_id).await?;
+    crate::modules::workbuddy_model_probe::fetch_cloud_models(&account).await
+}
+
+async fn load_codebuddy_cn_probe_account(
+    account_id: String,
+) -> Result<crate::models::codebuddy::CodebuddyAccount, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::codebuddy_cn_account::load_account(&account_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "WORKBUDDY_ACCOUNT_NOT_FOUND".to_string())
+}
+
+#[tauri::command]
+pub async fn fetch_buddy_model_free_quota(
+    platform: String,
+    account_id: String,
+    model: String,
+) -> Result<Option<crate::modules::workbuddy_model_probe::ModelFreeQuota>, String> {
+    use crate::modules::workbuddy_model_probe::{fetch_model_free_quota, ProbeAccount};
+    match platform.as_str() {
+        "workbuddy" => {
+            let account = load_billing_account(account_id).await?;
+            fetch_model_free_quota(ProbeAccount::from_workbuddy(&account), &model).await
+        }
+        "codebuddy_cn" => {
+            let account = load_codebuddy_cn_probe_account(account_id).await?;
+            fetch_model_free_quota(ProbeAccount::from_codebuddy(&account), &model).await
+        }
+        _ => Err("WORKBUDDY_PROBE_INVALID_PLATFORM".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn probe_codebuddy_cn_model(
+    account_id: String,
+    model: String,
+    keep_conversation: Option<bool>,
+) -> Result<crate::modules::workbuddy_model_probe::WorkbuddyModelProbeResult, String> {
+    let account = load_codebuddy_cn_probe_account(account_id).await?;
+    crate::modules::workbuddy_model_probe::probe_cn_model(
+        &account,
+        &model,
+        keep_conversation.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn fetch_codebuddy_cn_cloud_models(
+    account_id: String,
+) -> Result<Vec<crate::modules::workbuddy_model_probe::WorkbuddyCloudModel>, String> {
+    let account = load_codebuddy_cn_probe_account(account_id).await?;
+    crate::modules::workbuddy_model_probe::fetch_cn_cloud_models(&account).await
 }
